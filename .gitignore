@@ -1,0 +1,12 @@
+/target/
+.env
+.env.*
+!.env.example
+*.local.toml
+/local/
+.DS_Store
+.claude/
+/stack/pki/out/
+/stack/state/
+/stack/tests/logs/
+__pycache__/

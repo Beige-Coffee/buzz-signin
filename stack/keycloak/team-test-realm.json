@@ -1,0 +1,118 @@
+{
+  "realm": "team-test",
+  "enabled": true,
+  "sslRequired": "external",
+  "accessTokenLifespan": 300,
+  "offlineSessionIdleTimeout": 2592000,
+  "users": [
+    {
+      "username": "ada",
+      "firstName": "Ada",
+      "lastName": "Test",
+      "email": "ada@team.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "ben",
+      "firstName": "Ben",
+      "lastName": "Test",
+      "email": "ben@team.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "cy",
+      "firstName": "Cy",
+      "lastName": "Test",
+      "email": "cy@team.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "dee",
+      "firstName": "Dee",
+      "lastName": "Test",
+      "email": "dee@team.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "owner",
+      "firstName": "Owner",
+      "lastName": "Test",
+      "email": "owner@team.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "eve",
+      "firstName": "Eve",
+      "lastName": "Test",
+      "email": "eve@outside.test",
+      "emailVerified": true,
+      "enabled": true,
+      "realmRoles": [
+        "offline_access"
+      ]
+    },
+    {
+      "username": "service-account-team-test-admin",
+      "enabled": true,
+      "serviceAccountClientId": "team-test-admin",
+      "clientRoles": {
+        "realm-management": [
+          "manage-users",
+          "view-users"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "buzz-signin",
+      "name": "buzz-signin (test stack)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "https://signin.test:9444/oidc/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      }
+    },
+    {
+      "clientId": "team-test-admin",
+      "name": "Test scripts: disable and enable test users",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true
+    }
+  ]
+}

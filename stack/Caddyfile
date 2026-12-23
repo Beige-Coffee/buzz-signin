@@ -1,0 +1,26 @@
+{
+	auto_https off
+	admin off
+}
+
+https://signin.test:9444 {
+	tls /pki/server.crt /pki/server.key
+	reverse_proxy signin:8080
+}
+
+https://relay.test:9444 {
+	tls /pki/server.crt /pki/server.key
+	reverse_proxy relay:3000
+}
+
+https://keycloak.test:9444 {
+	tls /pki/server.crt /pki/server.key
+	reverse_proxy keycloak:8080
+}
+
+# The Google run's address for the browser (compose.google.yml publishes the
+# port; signin-google.toml): plain http on localhost, since Google takes no
+# redirect on a .test name.
+http://localhost:9445 {
+	reverse_proxy signin:8080
+}

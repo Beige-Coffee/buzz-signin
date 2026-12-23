@@ -1,0 +1,50 @@
+# buzz-signin settings for the local test stack against Google
+# (PROVIDER=google, compose.provider.yml, compose.google.yml): a web client
+# whose redirect is http://localhost:9445/oidc/callback, and a Google
+# Workspace test account. This file is the pattern: the run reads a copy,
+# signin-google.local.toml, which git ignores, with the client ID and the
+# domain set, so that neither is in the repository. The google preset asks
+# for auth_time and for a refresh token, and makes no trip back for a new
+# login after `users unlink` (DESIGN.md 6.1). The client secret comes from
+# a file only the server reads.
+# Google takes no redirect on a .test name, and the stack's test authority
+# signs only .test names (pki/make-ca.sh), so the server is reached at
+# localhost over plain http, which dev_insecure allows on a loopback address
+# only. It also drops Secure and __Host- from the login cookie
+# (src/config.rs, dev_insecure); nothing of Google's side depends on it.
+public_url = "http://localhost:9445"
+dev_insecure = true
+listen = "0.0.0.0:8080"
+master_secret_files = ["/data/master.bin"]
+assertion_lifetime_seconds = 3600
+# Short intervals so a test run takes minutes (DESIGN.md section 15).
+jwks_refresh_interval_seconds = 30
+publish_margin_seconds = 10
+check_interval_connected_seconds = 60
+check_interval_idle_seconds = 120
+worker_tick_seconds = 2
+# The stock phone app's callback (block/buzz#10475, change 1) and a claimed
+# https callback, both matched as whole strings.
+app_callbacks = ["xyz.block.buzz.mobile:/auth/callback", "https://app.team.test/buzz/callback"]
+# The stack's proxy on the inside network, and a stand-in proxy that
+# tests/proxy_checks.py plays (DESIGN.md section 14). Without them every caller,
+# the relay included, would share one rate limit as the proxy's address.
+trusted_proxies = ["10.231.19.10", "10.231.19.250"]
+
+[oidc]
+preset = "google"
+issuer = "https://accounts.google.com"
+client_id = "YOUR-CLIENT-ID.apps.googleusercontent.com"
+client_secret_file = "/etc/buzz-signin/oidc-client-secret"
+# The google preset lets in only ID tokens whose hd claim is one of these
+# (src/rules.rs), so a personal Google account gets no account here.
+hosted_domains = ["your-workspace-domain.example"]
+
+# Everyone of the test account's Workspace domain.
+[[access.rules]]
+claim = "hd"
+claim_values = ["your-workspace-domain.example"]
+
+[[relays]]
+url = "wss://relay.test:9444"
+command_url = "http://relay:3000"

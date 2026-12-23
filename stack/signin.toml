@@ -1,0 +1,34 @@
+# buzz-signin settings for the local test stack. The client secret is in a
+# file that ./stack.sh up makes (testbed/test_secrets.py).
+public_url = "https://signin.test:9444"
+listen = "0.0.0.0:8080"
+master_secret_files = ["/data/master.bin"]
+assertion_lifetime_seconds = 3600
+# Short intervals so a test run takes minutes (DESIGN.md section 15).
+jwks_refresh_interval_seconds = 30
+publish_margin_seconds = 10
+check_interval_connected_seconds = 60
+check_interval_idle_seconds = 120
+worker_tick_seconds = 2
+# The stock phone app's callback (block/buzz#10475, change 1) and a claimed
+# https callback, both matched as whole strings.
+app_callbacks = ["xyz.block.buzz.mobile:/auth/callback", "https://app.team.test/buzz/callback"]
+# The stack's proxy on the inside network, and a stand-in proxy that
+# tests/proxy_checks.py plays (DESIGN.md section 14). Without them every caller,
+# the relay included, would share one rate limit as the proxy's address.
+trusted_proxies = ["10.231.19.10", "10.231.19.250"]
+
+[oidc]
+preset = "generic"
+issuer = "https://keycloak.test:9444/realms/team-test"
+client_id = "buzz-signin"
+client_secret_file = "/etc/buzz-signin/oidc-client-secret"
+ca_file = "/pki/ca.crt"
+allow_private_provider = true
+
+[[access.rules]]
+email_domains = ["team.test"]
+
+[[relays]]
+url = "wss://relay.test:9444"
+command_url = "http://relay:3000"

@@ -1,0 +1,7 @@
+# The build gets only what it compiles. Everything else stays out of the
+# build context, the test stack and its records included.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!migrations

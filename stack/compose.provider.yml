@@ -1,0 +1,12 @@
+# A run against a real provider, Okta, Entra ID or Google: `PROVIDER=okta
+# ./stack.sh up`. The sign-in server reads signin-$PROVIDER.toml in place of
+# signin.toml, or signin-$PROVIDER.local.toml when there is one (git ignores
+# it, so your own settings stay on your machine; stack.sh sets PROVIDER_TOML),
+# and the provider's client secret from the file PROVIDER_CLIENT_SECRET_FILE
+# names, mounted read-only in place of the test one. Only the server reads
+# that file. Runs with Keycloak leave this file out.
+services:
+  signin:
+    volumes:
+      - ${PROVIDER_TOML:?}:/etc/buzz-signin/signin.toml:ro
+      - ${PROVIDER_CLIENT_SECRET_FILE:?}:/etc/buzz-signin/oidc-client-secret:ro

@@ -1,0 +1,16 @@
+# The Google run (PROVIDER=google: stack.sh adds this file after
+# compose.provider.yml). Google takes no redirect on a .test name ("must end
+# with a public top-level domain"), and the stack's test authority signs only
+# signin.test, relay.test and keycloak.test (pki/make-ca.sh), so against
+# Google the sign-in server's public_url is http://localhost:9445, under
+# dev_insecure (signin-google.toml). The proxy answers that address
+# (Caddyfile); here its port is published, on this machine's 127.0.0.1 only.
+#
+# The relay cannot fetch the server's keys at that address: inside its
+# container localhost is the relay itself, and it refuses a plain-http key
+# address. stack.sh gives it the stack's https name for the same keys
+# (RELAY_JWKS_URI).
+services:
+  proxy:
+    ports:
+      - "127.0.0.1:9445:9445"
