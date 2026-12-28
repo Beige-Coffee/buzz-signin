@@ -1,6 +1,6 @@
 [package]
 name = "buzz-signin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "A NIP-FA sign-in server and NIP-FI issuer for Buzz communities"
@@ -41,6 +41,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints.clippy]

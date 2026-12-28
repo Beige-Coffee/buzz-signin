@@ -36,7 +36,7 @@ This is an early version. It has had no independent security audit.
 
 ## What the tests show
 
-The automated checks run on a local stack with Keycloak and a Buzz relay (`stack/tests/run_all.sh`). These results are from the run of 2026-12-23 on a relay from Buzz's main branch. The same checks passed on relay release 0.3.0.
+The automated checks run on a local stack with Keycloak and a Buzz relay (`stack/tests/run_all.sh`). These results are from the run of 2026-12-27 on a relay from Buzz's main branch. The same checks passed on relay release 0.3.0.
 
 | Threat | Test | Result |
 |---|---|---|
@@ -45,7 +45,7 @@ The automated checks run on a local stack with Keycloak and a Buzz relay (`stack
 | A lost laptop, after `users unlink` | `removal_checks.py` | Both connections closed within a second, the old key could not be linked again, and Keycloak asked for the password |
 | Login forgery, code injection and mix-up | `mixup.py` | The server's side held in every case. An app that checks neither `iss` nor `state` is open (below) |
 | A removed person's agents | `agent_checks.py` | Dropped with their owner, and refused afterwards |
-| Flooding | `limited_login_checks.py`, `failed_checks.py`, `pool_checks.py` | Rate limits held for each client address, for made-up sessions and agent grants and at sign-out too, and an address over its login limit still got the key set |
+| Flooding | `limited_login_checks.py`, `failed_checks.py`, `pool_checks.py` | Rate limits held for each client address, for made-up sessions and agent grants and at sign-out too. Real sessions and agent grants still worked from an address that others had flooded with made-up ones, and an address over its login limit still got the key set |
 | A restored backup | `removal_checks.py`, `db_checks.py` | Started on the restored data, the server refused to serve and left it as it was. `recover` then dropped everyone that data knew |
 | A hostile phone app's sign-in while the person is still signed in at the provider | `continue_checks.py` | The "Continue as ...?" page appeared. Its answer was refused without the cookie, with a wrong form value and from another site |
 | A provider that fails, or answers late | `session_checks.py` | Nobody was signed out by a failure, and a late refusal did not end a newer sign-in |

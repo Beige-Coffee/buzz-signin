@@ -131,12 +131,9 @@ pub async fn check(State(app): State<AppState>, req: Request) -> ApiResult {
     api::ok(json!({ "expires_at": rfc3339(s.expires_at), "email": s.email, "profile_projection": null }))
 }
 
-pub async fn logout(State(app): State<AppState>, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    let h = &parts.headers;
-    if let Err(e) = api::body(h, body, 1024).await {
-        return e.into_response();
-    }
+/// The sessions a sign-out names. Only a token in the form this server
+/// gives out reaches the database.
+pub fn to_end(app: &AppState, h: &HeaderMap) -> Vec<String> {
     let mut tokens = vec![];
     if let Auth::Bearer(t) = api::authorization(h) {
         tokens.push(t);
@@ -147,10 +144,18 @@ pub async fn logout(State(app): State<AppState>, req: Request) -> Response {
         }
     }
     tokens.dedup();
-    // Only a token in the form this server gives out reaches the database.
     tokens.retain(|t| t.starts_with(SESSION_PREFIX));
+    tokens
+}
+
+pub async fn logout(State(app): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let h = &parts.headers;
+    if let Err(e) = api::body(h, body, 1024).await {
+        return e.into_response();
+    }
     let mut unknown = false;
-    for t in tokens {
+    for t in to_end(&app, h) {
         let ended = sqlx::query_scalar("delete from sessions where session_hash = $1 returning account_id")
             .bind(hash(&t))
             .fetch_optional(&app.pool)

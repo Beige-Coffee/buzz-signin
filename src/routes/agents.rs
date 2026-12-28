@@ -3,9 +3,11 @@
 use crate::api::{self, ApiError, ApiResult, Auth};
 use crate::app::{cutoff_check, hash, lock_account, random_token, record_issue, use_proof, AppState, GRANT_PREFIX};
 use crate::config::relay_audience;
+use crate::limits::Class;
 use crate::revoke::{revoke_agent_locked, AgentRevoke};
 use crate::routes::assertion::AssertionBody;
 use crate::routes::session::{live_session, session_token};
+use crate::routes::OutOfFailures;
 use crate::signing::sign_jws;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -48,8 +50,16 @@ pub async fn grant(State(app): State<AppState>, req: Request) -> ApiResult {
         return Err(ApiError::new(403, "agent_unsupported"));
     }
     // Counted per session (DESIGN.md section 14), before any database work.
-    if let Some(wait) = app.limits.take(crate::limits::Class::Session, crate::limits::secret_key(&f["subject_token"])) {
+    if let Some(wait) = app.limits.take(Class::Session, crate::limits::secret_key(&f["subject_token"])) {
+        app.limits.note_refused(Class::Session);
         return Err(ApiError::limited(wait));
+    }
+    // From an address out of failed checks, only a session this server gave out.
+    if let Some(&OutOfFailures(wait)) = parts.extensions.get() {
+        if !app.recogniser.gave_out(&f["subject_token"]).await {
+            app.limits.note_refused(Class::Failed);
+            return Err(ApiError::limited(wait));
+        }
     }
     // The proof comes before any database work, all but its time.
     let url = app.cfg.endpoint("/v1/nip-fi/agent-grant");

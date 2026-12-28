@@ -118,6 +118,51 @@ fn limit_key(path: &str, req: &Request, client: Option<std::net::IpAddr>) -> Opt
     }
 }
 
+/// Marks an agent grant from an address that has used up its allowance of
+/// failed credential checks, with the seconds until it has one again. The
+/// session is in the body, so the handler asks whether to go on.
+#[derive(Clone, Copy)]
+pub struct OutOfFailures(pub u64);
+
+/// The limit a request has met, if any, and the seconds to wait.
+fn over_limit(
+    app: &AppState,
+    path: &str,
+    req: &Request,
+    client: Option<std::net::IpAddr>,
+    failures: Option<limits::Key>,
+) -> Option<(Class, u64)> {
+    if let Some((class, key)) = limit_key(path, req, client) {
+        if let Some(wait) = app.limits.take(class, key) {
+            return Some((class, wait));
+        }
+    }
+    failures.and_then(|k| app.limits.out_of_failures(k)).map(|wait| (Class::Failed, wait))
+}
+
+/// The credentials that a request on a credential route names in its headers.
+fn named(app: &AppState, path: &str, req: &Request) -> Vec<String> {
+    match api::authorization(req.headers()) {
+        _ if path == "/v1/auth/logout" => session::to_end(app, req.headers()),
+        Auth::Bearer(t) => vec![t],
+        _ => vec![],
+    }
+}
+
+/// Whether the server gave out one of these credentials. Every other route
+/// has counted the session by then. A sign-out counts it here, so that one
+/// session can't be ended a thousand times at once.
+async fn recognised(app: &AppState, path: &str, credentials: Vec<String>) -> bool {
+    for c in credentials {
+        if app.recogniser.gave_out(&c).await
+            && (path != "/v1/auth/logout" || app.limits.take(Class::Session, limits::secret_key(&c)).is_none())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Headers on every answer (section 6), the 16 KiB header limit, the rate
 /// limits (DESIGN.md section 14), and the refusal to serve while the database
 /// differs from the recorded one. Any answer given before the request's
@@ -126,7 +171,7 @@ fn limit_key(path: &str, req: &Request, client: Option<std::net::IpAddr>) -> Opt
 async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
     let (body, read) = track(body);
-    let req = Request::from_parts(parts, body);
+    let mut req = Request::from_parts(parts, body);
     let path = req.uri().path().to_string();
     let header_bytes: usize =
         req.headers().iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>() + req.uri().to_string().len();
@@ -141,11 +186,19 @@ async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Respons
     let other_database = || api::ApiError::retry("issuance_unavailable", 60).into_response();
     let early = if header_bytes > 16 * 1024 {
         Some(text(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large\n"))
-    } else if let Some(wait) = limit_key(&path, &req, client.map(|c| c.0)).and_then(|(class, key)| app.limits.take(class, key)) {
-        Some(if browser { login::limited(&app, &req, wait) } else { api::ApiError::limited(wait).into_response() })
-    } else if let Some(wait) = failures.and_then(|k| app.limits.refuse_failed(k)) {
-        // Before the session or grant is read from the database.
-        Some(api::ApiError::limited(wait).into_response())
+    } else if let Some((class, wait)) = over_limit(&app, &path, &req, client.map(|c| c.0), failures) {
+        // These two are an address's, and an office shares one: they refuse
+        // made-up credentials, and never one that this server gave out.
+        let shared = matches!(class, Class::Logout | Class::Failed) && !refused();
+        if shared && recognised(&app, &path, named(&app, &path, &req)).await {
+            None
+        } else if shared && path == "/v1/nip-fi/agent-grant" {
+            req.extensions_mut().insert(OutOfFailures(wait));
+            None
+        } else {
+            app.limits.note_refused(class);
+            Some(if browser { login::limited(&app, &req, wait) } else { api::ApiError::limited(wait).into_response() })
+        }
     } else if refused() {
         Some(other_database())
     } else {
@@ -343,20 +396,114 @@ mod tests {
         assert_eq!(t.reached(), 1);
     }
 
+    /// Requests from an office, one address, which somebody else's made-up
+    /// tokens have used up the allowance of: a credential the server gave
+    /// out goes on to the database, and a made-up one is refused before it.
+    #[tokio::test]
+    async fn nobody_is_refused_for_somebody_elses_made_up_tokens() {
+        let t = TestApp::that_gave_out(&["bsi_s_ada", "bsi_g_agent"]).await;
+        let office = limits::address_key("192.0.2.1".parse().unwrap());
+        for _ in 0..2 {
+            t.app.limits.count_failed(office);
+        }
+        let agent = NostrKeys::generate();
+        let body = format!(r#"{{"relay_url":"wss://relay.test","nostr_pubkey":"{}"}}"#, agent.pubkey());
+        let ask = async |method: Method, path: &str, credential: &str| {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let url = format!("https://signin.test{path}");
+            let before = t.reached();
+            let r = if path == "/v1/nip-fi/agent-grant" {
+                let form = grant_form(credential, &agent);
+                let proof = proof(&agent, &url, form.as_bytes(), now, true);
+                let headers = [("content-type", "application/x-www-form-urlencoded"), ("nostr-authorization", proof.as_str())];
+                t.ask("192.0.2.1", method, path, &headers, &form).await
+            } else {
+                let (bearer, proof) = (format!("Bearer {credential}"), proof(&agent, &url, body.as_bytes(), now, true));
+                let form = path == "/v1/nip-fi/agent-revoke";
+                let kind = if form { "application/x-www-form-urlencoded" } else { "application/json" };
+                let sent = if form { format!("agent_pubkey={}", agent.pubkey()) } else { body.clone() };
+                let headers = [("authorization", bearer.as_str()), ("content-type", kind), ("nostr-authorization", &proof)];
+                t.ask("192.0.2.1", method, path, &headers, &sent).await
+            };
+            (r.status().as_u16(), t.reached() - before)
+        };
+        let routes = [
+            (Method::GET, "/v1/session", "bsi_s_ada", 503),
+            (Method::POST, "/v1/identity/assertions", "bsi_s_ada", 503),
+            (Method::POST, "/v1/nip-fi/agent-grant", "bsi_s_ada", 503),
+            (Method::POST, "/v1/nip-fi/agent-revoke", "bsi_s_ada", 503),
+            (Method::POST, "/v1/nip-fi/agent-assertion", "bsi_g_agent", 503),
+            (Method::POST, "/v1/auth/logout", "bsi_s_ada", 204),
+        ];
+        let refused = t.app.limits.refused_by(Class::Failed);
+        for (method, path, right, status) in routes.clone() {
+            // The database behind this test's server doesn't answer, so 503
+            // is what a session check says once it has let the request on.
+            assert_eq!(ask(method, path, right).await, (status, 1), "{path}");
+        }
+        assert_eq!(t.app.limits.refused_by(Class::Failed), refused, "none of them counts as refused");
+        for (method, path, _, _) in routes.clone() {
+            assert_eq!(ask(method, path, "bsi_s_made-up").await, (429, 0), "{path}");
+        }
+        assert_eq!(t.app.limits.refused_by(Class::Failed), refused + 6);
+        // A server that found another database behind it recognises nobody.
+        t.app.refusing.store(true, Ordering::Relaxed);
+        for (method, path, right, _) in routes {
+            assert_eq!(ask(method, path, right).await, (429, 0), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_sign_outs_keeps_nobody_signed_in() {
+        let t = TestApp::that_gave_out(&["bsi_s_ada"]).await;
+        for i in 0..5 {
+            assert_eq!(sign_out(&t, "192.0.2.1", &format!("bsi_s_{i}")).await, if i < 3 { 204 } else { 429 });
+        }
+        assert_eq!(t.reached(), 3);
+        assert_eq!(sign_out(&t, "192.0.2.1", "bsi_s_ada").await, 204);
+        assert_eq!(t.reached(), 4, "her session goes to the database to be ended");
+        assert_eq!(sign_out(&t, "192.0.2.1", "bsi_s_made-up").await, 429);
+        // As often as a session may ask for anything, and no more often.
+        while t.app.limits.take(Class::Session, limits::secret_key("bsi_s_ada")).is_none() {}
+        assert_eq!(sign_out(&t, "192.0.2.1", "bsi_s_ada").await, 429);
+        assert_eq!(t.reached(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_is_recognised_by_either_session_it_names() {
+        let mut t = TestApp::that_gave_out(&["bsi_s_ada"]).await;
+        for _ in 0..2 {
+            t.app.limits.count_failed(limits::address_key("192.0.2.1".parse().unwrap()));
+        }
+        let ask = async |t: &TestApp, headers: &[(&str, &str)]| {
+            let before = t.reached();
+            let r = t.ask("192.0.2.1", Method::POST, "/v1/auth/logout", headers, "").await;
+            (r.status().as_u16(), t.reached() - before)
+        };
+        let (made_up, ada) = (("authorization", "Bearer bsi_s_made-up"), ("x-bb-session-credential", "bsi_s_ada"));
+        assert_eq!(ask(&t, &[ada]).await, (429, 0), "the app's own header counts for nothing by default");
+        Arc::get_mut(&mut t.app).expect("nobody else has it").cfg.accept_app_signout_header = true;
+        assert_eq!(ask(&t, &[ada]).await, (204, 1));
+        assert_eq!(ask(&t, &[made_up, ada]).await, (204, 2), "both go to the database to be ended");
+        assert_eq!(ask(&t, &[made_up]).await, (429, 0));
+    }
+
+    fn grant_form(session: &str, agent: &NostrKeys) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
+            .append_pair("subject_token", session)
+            .append_pair("subject_token_type", "urn:nostr:params:oauth:token-type:nip-fa-session")
+            .append_pair("requested_token_type", "urn:nostr:params:oauth:token-type:nip-fi-agent-grant")
+            .append_pair("agent_pubkey", &agent.pubkey())
+            .append_pair("owner_attestation", "{}")
+            .finish()
+    }
+
     #[tokio::test]
     async fn an_agent_grant_with_a_bad_proof_never_reaches_the_database() {
         let t = TestApp::new().await;
         let agent = NostrKeys::generate();
-        let form = |session: &str| {
-            url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
-                .append_pair("subject_token", session)
-                .append_pair("subject_token_type", "urn:nostr:params:oauth:token-type:nip-fa-session")
-                .append_pair("requested_token_type", "urn:nostr:params:oauth:token-type:nip-fi-agent-grant")
-                .append_pair("agent_pubkey", &agent.pubkey())
-                .append_pair("owner_attestation", "{}")
-                .finish()
-        };
+        let form = |session: &str| grant_form(session, &agent);
         let ask = async |body: &str, proof: &str| {
             let headers = [("content-type", "application/x-www-form-urlencoded"), ("nostr-authorization", proof)];
             t.ask("192.0.2.1", Method::POST, "/v1/nip-fi/agent-grant", &headers, body).await.status().as_u16()

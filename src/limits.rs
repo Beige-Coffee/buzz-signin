@@ -13,7 +13,11 @@
 //!
 //! Failed credential checks are also counted per client address, so a
 //! stranger's made-up tokens cost a bounded number of database reads: an
-//! address that has used up its allowance is refused before the read.
+//! address that has used up its allowance is refused before the read,
+//! unless the server recognises the credential as one it gave out
+//! (`recognise`). The same goes for sign-out over its limit, which then
+//! counts per session, too. So nobody is kept in or out by somebody else's
+//! tokens from the same address.
 //! Behind a proxy the server has not been told about, everyone would share
 //! one address, and one stranger's made-up tokens would get them all
 //! refused. So this count runs only while
@@ -135,17 +139,14 @@ impl Limits {
     }
 
     /// Takes one request from the caller's allowance. `None` lets it
-    /// through; `Some(seconds)` refuses it, with the whole seconds until one
-    /// more request is allowed, for `Retry-After`.
+    /// through; `Some(seconds)` says that nothing is left, with the whole
+    /// seconds until one more request is allowed, for `Retry-After`.
     pub fn take(&self, class: Class, key: Key) -> Option<u64> {
-        let wait = self.take_at(class, key, Instant::now());
-        if wait.is_some() {
-            self.note_refused(class);
-        }
-        wait
+        self.take_at(class, key, Instant::now())
     }
 
-    fn note_refused(&self, class: Class) {
+    /// Counts a request that is refused for this limit.
+    pub fn note_refused(&self, class: Class) {
         // Logged at 1, 10, 100, ... refusals, so a flood cannot fill the log.
         let n = self.tables[&class].refused.fetch_add(1, Ordering::Relaxed) + 1;
         if power_of_ten(n) {
@@ -154,21 +155,14 @@ impl Limits {
     }
 
     /// Before the database read on a route with a credential: `Some(seconds)`
-    /// refuses a request from an address that has used up its allowance of
-    /// failed credential checks. It takes nothing, and keeps nothing for an
-    /// address with no failures.
-    pub fn refuse_failed(&self, key: Key) -> Option<u64> {
-        if !self.failures {
-            return None;
-        }
-        let wait = self.refuse_failed_at(key, Instant::now());
-        if wait.is_some() {
-            self.note_refused(Class::Failed);
-        }
-        wait
+    /// when the address has used up its allowance of failed credential
+    /// checks. It takes nothing, and keeps nothing for an address with no
+    /// failures.
+    pub fn out_of_failures(&self, key: Key) -> Option<u64> {
+        self.failures.then(|| self.out_of_failures_at(key, Instant::now())).flatten()
     }
 
-    fn refuse_failed_at(&self, key: Key, now: Instant) -> Option<u64> {
+    fn out_of_failures_at(&self, key: Key, now: Instant) -> Option<u64> {
         let t = &self.tables[&Class::Failed];
         let per_second = f64::from(t.rate.per_minute) / 60.0;
         let m = t.entries.lock().expect("rate limit count");
@@ -178,7 +172,7 @@ impl Limits {
     }
 
     /// After a credential check failed: one from the address's allowance.
-    /// Requests that passed `refuse_failed` together can take it below
+    /// Requests that passed `out_of_failures` together can take it below
     /// nothing, down to minus the burst, and the address then waits that
     /// much longer.
     pub fn count_failed(&self, key: Key) {
@@ -394,17 +388,17 @@ mod tests {
         let a = address_key(ip("192.0.2.1"));
         let b = address_key(ip("192.0.2.2"));
         // Nothing kept for an address with no failures, and successes take nothing.
-        assert_eq!(l.refuse_failed_at(a, t0), None);
+        assert_eq!(l.out_of_failures_at(a, t0), None);
         assert!(l.tables[&Class::Failed].entries.lock().unwrap().is_empty());
         for _ in 0..3 {
-            assert_eq!(l.refuse_failed_at(a, t0), None);
+            assert_eq!(l.out_of_failures_at(a, t0), None);
             l.count_failed_at(a, t0);
         }
-        assert_eq!(l.refuse_failed_at(a, t0), Some(1));
+        assert_eq!(l.out_of_failures_at(a, t0), Some(1));
         // A neighbour has its own allowance.
-        assert_eq!(l.refuse_failed_at(b, t0), None);
+        assert_eq!(l.out_of_failures_at(b, t0), None);
         // One a second at 60 a minute.
-        assert_eq!(l.refuse_failed_at(a, t0 + Duration::from_millis(1000)), None);
+        assert_eq!(l.out_of_failures_at(a, t0 + Duration::from_millis(1000)), None);
     }
 
     #[test]
@@ -417,9 +411,9 @@ mod tests {
         for _ in 0..10 {
             l.count_failed_at(a, t0);
         }
-        assert_eq!(l.refuse_failed_at(a, t0), Some(4));
-        assert_eq!(l.refuse_failed_at(a, t0 + Duration::from_secs(3)), Some(1));
-        assert_eq!(l.refuse_failed_at(a, t0 + Duration::from_secs(4)), None);
+        assert_eq!(l.out_of_failures_at(a, t0), Some(4));
+        assert_eq!(l.out_of_failures_at(a, t0 + Duration::from_secs(3)), Some(1));
+        assert_eq!(l.out_of_failures_at(a, t0 + Duration::from_secs(4)), None);
     }
 
     #[test]
@@ -431,7 +425,7 @@ mod tests {
         );
         let a = address_key(ip("192.0.2.1"));
         for _ in 0..5 {
-            assert_eq!(l.refuse_failed(a), None);
+            assert_eq!(l.out_of_failures(a), None);
             l.count_failed(a);
         }
         assert!(l.tables[&Class::Failed].entries.lock().unwrap().is_empty());

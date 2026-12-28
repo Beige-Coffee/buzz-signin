@@ -8,7 +8,9 @@ only while `trusted_proxies` is set (../signin.toml sets it), and only under
 an address that is one client's: the client a trusted proxy names, or a
 peer that sent no forwarding header. An address that has used up its
 allowance (120 failures at once, then 120 a minute) is refused before the
-database read, whatever credential it brings. The same server with no
+database read, unless the server recognises the credential as one it gave
+out (src/recognise.rs): an office shares one address, and nobody there is
+refused for somebody else's tokens. The same server with no
 `trusted_proxies` counts nothing: dev_checks.py.
 
 Two routes answer a bad credential with something other than 401: sign-out
@@ -42,13 +44,15 @@ from urllib.parse import urlencode
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import signin_client as sc  # noqa: E402
-from agent_checks import GRANT, REQUESTED, SUBJECT  # noqa: E402
-from removal_checks import note, observe, stack, RECORD, COUNTS, RUN  # noqa: E402
+from agent_checks import attestation, grant, GRANT, REQUESTED, SUBJECT  # noqa: E402
+from removal_checks import fresh_start, key, note, observe, stack, RECORD, COUNTS, RUN  # noqa: E402
 
 IMAGE = "rust:1.98.1-bookworm"  # the server's own image, which has curl
 P, C = "10.231.19.250", "10.231.19.60"
 SESSION = "http://signin:8080/v1/session"
 LOGOUT = "http://signin:8080/v1/auth/logout"
+AGENT_GRANT, AGENT_ASSERTION = "http://signin:8080/v1/nip-fi/agent-grant", "http://signin:8080/v1/nip-fi/agent-assertion"
+FORM, JSON = "Content-Type: application/x-www-form-urlencoded", "Content-Type: application/json"
 ALLOWANCE = 120  # failed_credentials, burst, the default (src/config.rs)
 FLOOD = 150
 
@@ -58,17 +62,20 @@ def made_up():
 
 
 def run(address, requests, header=None):
-    """Requests from `address`, in one curl run, each (method, url, token).
-    `header` is a forwarding header sent with every one. Returns each
-    answer's (status, retry-after, seconds)."""
+    """Requests from `address`, in one curl run, each (method, url, token),
+    or with its own headers and body after these. `header` is a forwarding
+    header sent with every one. Returns each answer's (status, retry-after,
+    seconds)."""
     curl = ["curl"]
-    for i, (method, url, token) in enumerate(requests):
+    for i, (method, url, token, *own) in enumerate(requests):
         if i:
             curl.append("--next")
-        curl += ["-s", "-o", "/dev/null", "-X", method, "-w", "A|%{http_code}|%header{retry-after}|%{time_total}\\n",
-                 "-H", f"Authorization: Bearer {token}"]
+        curl += ["-s", "-o", "/dev/null", "-X", method, "-w", "A|%{http_code}|%header{retry-after}|%{time_total}\\n"]
+        headers, body = own or ([JSON], "{}")
+        if token:
+            curl += ["-H", f"Authorization: Bearer {token}"]
         if method == "POST":
-            curl += ["-H", "Content-Type: application/json", "--data", "{}"]
+            curl += [arg for h in headers for arg in ("-H", h)] + ["--data", body]
         if header:
             curl += ["-H", header]
         curl.append(url)
@@ -79,24 +86,30 @@ def run(address, requests, header=None):
     return [(int(a), b, float(c)) for a, b, c in re.findall(r"A\|(\d{3})\|([^|]*)\|([\d.]+)", r.stdout)]
 
 
+def agent_grant(agent, session, attested="{}", proof="good"):
+    """The request for an agent grant, with a proof by the agent's key: a
+    good one, an "old" one, made ten minutes ago, or a "bad" one, for another
+    body."""
+    body = urlencode({"grant_type": GRANT, "subject_token": session, "subject_token_type": SUBJECT,
+                      "requested_token_type": REQUESTED, "agent_pubkey": agent.pubkey, "owner_attestation": attested})
+    signed = body + "x" if proof == "bad" else body
+    at = time.time() - 600 if proof == "old" else None
+    shown = sc.proof(agent, f"{sc.BASE}/v1/nip-fi/agent-grant", signed.encode(), at=at)
+    return "POST", AGENT_GRANT, None, [FORM, f"Nostr-Authorization: {shown}"], body
+
+
+def agent_assertion(agent, grant_token):
+    """The request for an agent's assertion."""
+    body = json.dumps({"relay_url": sc.RELAY, "nostr_pubkey": agent.pubkey})
+    shown = sc.proof(agent, f"{sc.BASE}/v1/nip-fi/agent-assertion", body.encode())
+    return "POST", AGENT_ASSERTION, grant_token, [JSON, f"Nostr-Authorization: {shown}"], body
+
+
 def grants(address, header, n, proof="good"):
-    """`n` agent grants from `address`, each with a made-up session and a
-    proof by a key of its own: a good one, an "old" one, made ten minutes
-    ago, or a "bad" one, for another body."""
-    curl = ["curl"]
-    for i in range(n):
-        agent = sc.nostr.Keys(secrets.token_hex(32))
-        body = urlencode({"grant_type": GRANT, "subject_token": made_up(), "subject_token_type": SUBJECT,
-                          "requested_token_type": REQUESTED, "agent_pubkey": agent.pubkey, "owner_attestation": "{}"})
-        signed = body + "x" if proof == "bad" else body
-        at = time.time() - 600 if proof == "old" else None
-        curl += (["--next"] if i else []) + [
-            "-s", "-o", "/dev/null", "-w", "A|%{http_code}|%header{retry-after}|%{time_total}\\n", "--data", body,
-            "-H", "Nostr-Authorization: " + sc.proof(agent, f"{sc.BASE}/v1/nip-fi/agent-grant", signed.encode(), at=at),
-            "-H", header, "http://signin:8080/v1/nip-fi/agent-grant"]
-    cmd = ["docker", "run", "--rm", "--pull", "never", "--network", "bsitest_inside", "--ip", address, IMAGE, *curl]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    return [(int(a), b, float(c)) for a, b, c in re.findall(r"A\|(\d{3})\|([^|]*)\|([\d.]+)", r.stdout)]
+    """`n` agent grants from `address`, each with a made-up session and a key
+    of its own."""
+    agents = [sc.nostr.Keys(secrets.token_hex(32)) for _ in range(n)]
+    return run(address, [agent_grant(a, made_up(), proof=proof) for a in agents], header)
 
 
 def tally(answers):
@@ -110,16 +123,18 @@ def flood(address, header=None):
     return run(address, [("GET", SESSION, made_up()) for _ in range(FLOOD)], header)
 
 
-def refused(address, header, method, url, token):
+def refused(address, header, *request):
     """The answer from an address whose allowance is used up: made-up tokens
-    first take what refilled since (two a second), then the request checked.
-    An answer other than 429 means the allowance refilled in between, and
-    the check is tried again, up to four times."""
+    first take what refilled since (two a second), then the request checked,
+    then one more made-up token. When that one doesn't get 429, the
+    allowance refilled in between, and the check is tried again, up to four
+    times."""
     for _ in range(4):
-        a = run(address, [("GET", SESSION, made_up()) for _ in range(10)] + [(method, url, token)], header)[-1]
-        if a[0] == 429:
+        *_, a, after = run(address, [("GET", SESSION, made_up()) for _ in range(10)] + [request]
+                           + [("GET", SESSION, made_up())], header)
+        if after[0] == 429:
             return a
-        observe("inside the allowance again; trying again", [address, url, a[0]])
+        observe("inside the allowance again; trying again", [address, request[1], a[0], after[0]])
     return a
 
 
@@ -177,19 +192,32 @@ async def main():
          "failed credential checks per client address: 120 at once, then 120 a minute", line)
     before_refused, before_unlisted, _ = status_numbers()
 
-    await sc.ensure_person("failcheck")
+    await fresh_start(await sc.ensure_person("failcheck"), "failcheck")
     token = (await sc.sign_in("failcheck")).session_token
+    owner, a1, a2 = key("failcheck-owner"), key("failcheck-agent-1"), key("failcheck-agent-2")
+    st, j, _ = await sc.assertion(token, owner)
+    st, j = await grant(token, owner, a1)
+    note("failcheck's agent gets a grant from their own address: 200", 200, st, j.get("error", ""))
+    agents_grant = j.get("access_token")
     X, Y, Z = "198.51.100.130", "198.51.100.131", "198.51.100.132"
     xff = "X-Forwarded-For: "
 
     # Through a trusted proxy that names the client: counted under it.
     counted_part(f"P naming {X}", P, xff + X)
     st, ra, _ = refused(P, xff + X, "GET", SESSION, token)
-    note(f"{X}, over its allowance, is refused with a valid session too: 429", 429, st)
-    note(f"{X}: the session's own assertion route is refused too: 429", 429,
+    note(f"{X}, over its allowance: a valid session is not refused for the made-up ones: 200", 200, st)
+    note(f"{X}: nor on the assertion route, which asks for the proof this request lacks: 400", 400,
          refused(P, xff + X, "POST", "http://signin:8080/v1/identity/assertions", token)[0])
-    note(f"{X}: the agent assertion route is refused too: 429", 429,
-         refused(P, xff + X, "POST", "http://signin:8080/v1/nip-fi/agent-assertion", made_up())[0])
+    note(f"{X}: a made-up session is refused there: 429", 429,
+         refused(P, xff + X, "POST", "http://signin:8080/v1/identity/assertions", "bsi_s_" + made_up())[0])
+    note(f"{X}: a real agent grant gets its assertion: 200", 200,
+         refused(P, xff + X, *agent_assertion(a1, agents_grant))[0])
+    note(f"{X}: a made-up one is refused: 429", 429,
+         refused(P, xff + X, *agent_assertion(a1, "bsi_g_" + made_up()))[0])
+    note(f"{X}: a real session gets another agent its grant: 200", 200,
+         refused(P, xff + X, *agent_grant(a2, token, attestation(owner, a2.pubkey)))[0])
+    note(f"{X}: a made-up one is refused: 429", 429,
+         refused(P, xff + X, *agent_grant(a2, "bsi_s_" + made_up(), attestation(owner, a2.pubkey)))[0])
     y = run(P, [("GET", SESSION, token), ("GET", SESSION, made_up())], xff + Y)
     note(f"{Y}, behind the same proxy, has its own allowance: the session 200, a made-up token 401",
          [200, 401], [a[0] for a in y])
@@ -216,7 +244,12 @@ async def main():
     observe(f"{V}: {FLOOD} sign-outs with made-up sessions", t)
     note(f"{V}: at least the {ALLOWANCE} at once are read and get 204, and every other one 429", (True, FLOOD),
          (ALLOWANCE <= t.get("204", 0) < FLOOD, t.get("204", 0) + t.get("429", 0)))
-    note(f"{V}: a session check from there is refused too: 429", 429, refused(P, xff + V, "GET", SESSION, token)[0])
+    note(f"{V}: a session check from there with a made-up one is refused too: 429", 429,
+         refused(P, xff + V, "GET", SESSION, "bsi_s_" + made_up())[0])
+    note(f"{V}: and with a valid one it isn't: 200", 200, refused(P, xff + V, "GET", SESSION, token)[0])
+    spare = (await sc.sign_in("failcheck")).session_token
+    note(f"{V}: a real sign-out from there: 204", 204, refused(P, xff + V, "POST", LOGOUT, spare)[0])
+    note(f"{V}: and that session has ended: 401", 401, run(P, [("GET", SESSION, spare)], xff + Y)[0][0])
 
     # Refused before the database read: with every statement logged for a
     # moment, each made-up token answered 401 shows one session lookup in

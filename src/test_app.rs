@@ -23,6 +23,7 @@ app_callbacks = ["com.example.app:/auth/callback"]
 
 [rate_limits]
 login = { burst = 3, per_minute = 1 }
+session = { burst = 10, per_minute = 1 }
 failed_credentials = { burst = 2, per_minute = 1 }
 
 [oidc]
@@ -42,7 +43,14 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// A server that recognises no credential as its own (`recognise`).
     pub async fn new() -> TestApp {
+        TestApp::that_gave_out(&[]).await
+    }
+
+    /// A server that has given out these credentials, and knows so without
+    /// its database.
+    pub async fn that_gave_out(credentials: &[&str]) -> TestApp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port on this machine");
         let port = listener.local_addr().expect("address").port();
         let reached = Arc::new(AtomicUsize::new(0));
@@ -60,7 +68,8 @@ impl TestApp {
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(database);
         let cfg = toml::from_str(CONFIG).expect("configuration");
         let sealer = crate::seal::Sealer::from_secret(zeroize::Zeroizing::new([7; 32]));
-        let app = crate::build_app(cfg, sealer, pool, Arc::new(AtomicBool::new(false))).await.expect("app");
+        let mut app = crate::build_app(cfg, sealer, pool, Arc::new(AtomicBool::new(false))).await.expect("app");
+        Arc::get_mut(&mut app).expect("nobody else has it yet").recogniser = crate::recognise::tests::knowing(credentials).0;
         TestApp { app, reached }
     }
 

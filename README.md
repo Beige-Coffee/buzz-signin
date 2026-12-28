@@ -13,13 +13,13 @@ It is one program with one Postgres database. In Buzz's terms it is a NIP-FA ada
 
 ## Status: an early version to try
 
-This is version 0.1.0. **Don't use it in production yet.** It has not run in a real deployment and has had no independent security audit. It is here so that people can try it, find what breaks and help improve it.
+This is version 0.1.1. **Don't use it in production yet.** It has not run in a real deployment and has had no independent security audit. It is here so that people can try it, find what breaks and help improve it.
 
 **What has been tested**
 
 | Provider | How |
 |---|---|
-| Keycloak 26.4 | Automated: more than 500 checks of the running server on each of two relays, a build of Buzz's main branch and release 0.3.0. All passed on 2026-12-23 |
+| Keycloak 26.4 | Automated: more than 500 checks of the running server on each of two relays, a build of Buzz's main branch and release 0.3.0. All passed on 2026-12-27 |
 | Microsoft Entra ID, Okta | By hand on 2026-12-19: signing in, getting back in after a lost device, and removing a person at the provider |
 | Google Workspace | By hand on 2026-12-19: signing in, and getting back in after a lost device. Removing a person at Google has not been tried with this server |
 

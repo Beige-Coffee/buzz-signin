@@ -33,6 +33,8 @@ pub struct App {
     pub instance: Uuid,
     /// Rate limits (DESIGN.md section 14), counted in this process.
     pub limits: crate::limits::Limits,
+    /// Tells a credential this server gave out from a made-up one.
+    pub recogniser: crate::recognise::Recogniser,
     /// Where a request's client address comes from (DESIGN.md section 14).
     pub proxies: crate::proxies::Proxies,
     /// `rules::fingerprint` of the rules this process judges by.

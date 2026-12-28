@@ -13,6 +13,7 @@ mod net;
 mod nostr;
 mod oidc;
 mod proxies;
+mod recognise;
 mod relay_info;
 mod revoke;
 mod rewrap;
@@ -281,6 +282,7 @@ async fn build_app(cfg: Config, sealer: seal::Sealer, pool: sqlx::PgPool, refusi
     let limits = limits::Limits::new(&cfg.rate_limits, !cfg.trusted_proxies.is_empty());
     let proxies = proxies::Proxies::new(&cfg.trusted_proxies, &cfg.client_address_header)?;
     let rules_fingerprint = rules::fingerprint(&cfg.oidc, &cfg.access.rules);
+    let recogniser = recognise::Recogniser::new(pool.clone());
     Ok(Arc::new(App {
         cfg,
         pool,
@@ -292,6 +294,7 @@ async fn build_app(cfg: Config, sealer: seal::Sealer, pool: sqlx::PgPool, refusi
         database_reached: AtomicBool::new(false),
         instance: Uuid::new_v4(),
         limits,
+        recogniser,
         proxies,
         rules_fingerprint,
     }))
