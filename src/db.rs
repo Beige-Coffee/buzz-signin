@@ -49,6 +49,12 @@ pub async fn now<'e, E: Executor<'e, Database = Postgres>>(e: E) -> Result<i64> 
     Ok(t)
 }
 
+/// The same in milliseconds, where what came first within a second counts.
+pub async fn now_ms<'e, E: Executor<'e, Database = Postgres>>(e: E) -> Result<i64> {
+    let t: i64 = sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()) * 1000)::bigint").fetch_one(e).await?;
+    Ok(t)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbIdentity {
     pub system_identifier: Option<String>,

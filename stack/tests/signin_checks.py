@@ -35,7 +35,7 @@ import relay as rc  # noqa: E402
 
 RECORD, COUNTS = [], {"PASS": 0, "FAIL": 0, "SKIP": 0}
 CLI_VOLUME = os.environ.get("BUZZ_CLI_VOLUME", "bsitest-buzz-cli")
-CLI_IMAGE = os.environ.get("BUZZ_CLI_IMAGE", "ghcr.io/block/buzz:sha-5414efb")
+CLI_IMAGE = os.environ.get("BUZZ_CLI_IMAGE", "ghcr.io/block/buzz:0.5.0")
 PULL = os.environ.get("PULL_POLICY", "missing")
 
 

@@ -6,14 +6,14 @@
 #   make-ca.sh all    new authority (if none) and a new server certificate
 #   make-ca.sh leaf   a new server certificate from the existing authority
 #
-# The authority can vouch only for the stack's three names and names under
+# The authority can vouch only for the stack's four names and names under
 # them (RFC 5280 name constraints), and for no IP address at all.
 # The test scripts trust it through one file and nothing else. Certificates are
 # short-lived: 120 days for the authority, 90 for the server certificate.
 set -eu
 umask 077
 cd /pki
-NAMES="signin.test relay.test keycloak.test"
+NAMES="signin.test relay.test keycloak.test authentik.test"
 STAMP=$(date -u +%Y-%m-%d)
 
 if [ ! -f ca.key ]; then
@@ -33,6 +33,7 @@ nameConstraints = critical,@nc
 permitted;DNS.0 = signin.test
 permitted;DNS.1 = relay.test
 permitted;DNS.2 = keycloak.test
+permitted;DNS.3 = authentik.test
 excluded;IP.0 = 0.0.0.0/0.0.0.0
 excluded;IP.1 = ::/::
 CNF

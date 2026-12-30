@@ -101,11 +101,21 @@ pub async fn issue(State(app): State<AppState>, req: Request) -> ApiResult {
                 .await?;
             crate::db::audit(&mut *tx, Some(acct.id), "key-link", json!({ "pubkey": b.nostr_pubkey })).await?;
             end_lapsed_sessions(&mut tx, acct.id, now, app.cfg.unlinked_session_seconds, &hash(&token)).await?;
+            // Listed as active: the new key goes on the member lists.
+            crate::directory::settle_account(&mut tx, &app.cfg, acct.id, &[]).await?;
         }
     }
     let exp = (now + app.cfg.assertion_lifetime_seconds).min(expires_at);
     record_issue(&mut tx, acct.id, now, exp).await?;
     tx.commit().await?;
+    app.wake();
+    // The app connects as soon as it has its assertion, so its person is put
+    // on that relay's member list first (DESIGN.md section 19).
+    crate::members::before_assertion(&app, &b.relay_url, &b.nostr_pubkey).await;
+    if app.cfg.directory.is_some() {
+        // That can take seconds, in which the person may have left.
+        live_session(&app, &token, crate::db::now(&app.pool).await?).await?;
+    }
     // 10. Signed after the commit.
     let claims = json!({
         "iss": app.cfg.public_url,

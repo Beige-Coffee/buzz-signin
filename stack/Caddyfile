@@ -18,6 +18,12 @@ https://keycloak.test:9444 {
 	reverse_proxy keycloak:8080
 }
 
+# Only while tests/authentik_checks.py runs (compose.authentik.yml).
+https://authentik.test:9444 {
+	tls /pki/server.crt /pki/server.key
+	reverse_proxy authentik:9000
+}
+
 # The Google run's address for the browser (compose.google.yml publishes the
 # port; signin-google.toml): plain http on localhost, since Google takes no
 # redirect on a .test name.

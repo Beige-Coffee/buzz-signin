@@ -22,6 +22,8 @@ pub enum Kind {
     Provider,
     /// Fresh claims failed the access rules.
     Rules,
+    /// The directory switched the person off or deleted them.
+    Directory,
 }
 
 impl Kind {
@@ -32,6 +34,7 @@ impl Kind {
             Kind::Unlink => "unlink",
             Kind::Provider => "provider-refused",
             Kind::Rules => "rules-refused",
+            Kind::Directory => "directory-left",
         }
     }
 }
@@ -105,6 +108,7 @@ pub async fn revoke_locked(
         let through = if kind == Kind::Unlink { None } else { Some(cutoff) };
         commands = queue_command(tx, cfg, key, exp, through, kind.name(), now).await?;
     }
+    let mut retired_agents: Vec<String> = vec![];
     if kind == Kind::Unlink {
         sqlx::query(
             "update key_roles set retired_at = $2 where account_id = $1 and retired_at is null and role in ('person','agent')",
@@ -113,11 +117,13 @@ pub async fn revoke_locked(
         .bind(now)
         .execute(&mut **tx)
         .await?;
-        sqlx::query("update agents set revoked_at = $2 where account_id = $1 and revoked_at is null")
-            .bind(acct.id)
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
+        retired_agents = sqlx::query_scalar(
+            "update agents set revoked_at = $2 where account_id = $1 and revoked_at is null returning agent_pubkey",
+        )
+        .bind(acct.id)
+        .bind(now)
+        .fetch_all(&mut **tx)
+        .await?;
         // The device was lost: whoever holds it may still be signed in at the
         // provider in its browser, so the next sign-in needs a provider login
         // made after now (routes/login.rs, fresh_enough).
@@ -126,6 +132,11 @@ pub async fn revoke_locked(
             .bind(now)
             .execute(&mut **tx)
             .await?;
+    }
+    // The other kinds are no leave: the keys stay on the member lists
+    // (DESIGN.md section 19).
+    if matches!(kind, Kind::Block | Kind::Unlink | Kind::Directory) {
+        crate::directory::settle_account(tx, cfg, acct.id, &retired_agents).await?;
     }
     crate::db::audit(
         &mut **tx,
@@ -146,10 +157,13 @@ pub async fn revoke(pool: &PgPool, cfg: &Config, id: Uuid, kind: Kind, actor: &s
     Ok(out)
 }
 
-pub async fn unblock(pool: &PgPool, id: Uuid, actor: &str) -> Result<()> {
+/// Lets a blocked person sign in again. It can't undo a leave: whom the
+/// directory doesn't list as active stays off the member lists and out.
+pub async fn unblock(pool: &PgPool, cfg: &Config, id: Uuid, actor: &str) -> Result<()> {
     let mut tx = pool.begin().await?;
     let Some(_) = lock_account(&mut tx, id).await? else { bail!("no account {id}") };
     sqlx::query("update accounts set status = 'active' where id = $1").bind(id).execute(&mut *tx).await?;
+    crate::directory::settle_account(&mut tx, cfg, id, &[]).await?;
     crate::db::audit(&mut *tx, Some(id), "unblock", json!({ "actor": actor })).await?;
     tx.commit().await?;
     Ok(())
@@ -217,7 +231,7 @@ pub async fn revoke_agent_locked(
 /// every session and grant, advances every counter and cutoff, deletes the
 /// refresh tokens, tells each relay to drop every known key for one full
 /// assertion lifetime, replaces the signing keys and records the database.
-pub async fn recover(pool: &PgPool, cfg: &Config, sealer: &crate::seal::Sealer) -> Result<(usize, usize)> {
+pub async fn recover(pool: &PgPool, cfg: &Config, sealer: &crate::seal::Sealer) -> Result<(usize, usize, u64)> {
     let mut tx = pool.begin().await?;
     let ids: Vec<Uuid> = sqlx::query_scalar("select id from accounts order by id for update").fetch_all(&mut *tx).await?;
     let now = crate::db::now(&mut *tx).await?;
@@ -245,6 +259,7 @@ pub async fn recover(pool: &PgPool, cfg: &Config, sealer: &crate::seal::Sealer) 
     sqlx::query("delete from agent_grants").execute(&mut *tx).await?;
     sqlx::query("delete from login_codes").execute(&mut *tx).await?;
     crate::signing::replace_all(&mut tx, sealer).await?;
+    let held = crate::directory::hold(&mut tx, now).await?;
     crate::db::audit(&mut *tx, None, "recover", json!({ "accounts": ids.len(), "commands": commands })).await?;
     tx.commit().await?;
     let mut c = pool.acquire().await?;
@@ -253,5 +268,5 @@ pub async fn recover(pool: &PgPool, cfg: &Config, sealer: &crate::seal::Sealer) 
     if let Some((before, after)) = crate::db::check_timeline(&mut c).await? {
         println!("the database's timeline changed from {before} to {after}; recorded");
     }
-    Ok((ids.len(), commands))
+    Ok((ids.len(), commands, held))
 }

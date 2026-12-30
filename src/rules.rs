@@ -5,7 +5,7 @@ use crate::config::{Oidc, Rule};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-fn claim<'a>(claims: &'a Value, path: &str) -> Option<&'a Value> {
+pub fn claim<'a>(claims: &'a Value, path: &str) -> Option<&'a Value> {
     if let Some(v) = claims.get(path) {
         return Some(v);
     }

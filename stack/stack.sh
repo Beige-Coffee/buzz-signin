@@ -26,8 +26,8 @@
 #                           authority and the build volumes stay
 #
 # PULL_POLICY=never uses local images only, here and in pki.sh.
-# RELAY_IMAGE=ghcr.io/block/buzz:0.3.0 ./stack.sh up runs the release relay
-# in place of the pinned main-branch build. PY names a Python with the
+# RELAY_IMAGE=ghcr.io/block/buzz:0.3.0 ./stack.sh up runs that older relay
+# in place of release 0.5.0. PY names a Python with the
 # packages in tests/requirements.txt. The relay's settings (the admin's
 # public key and the issuer's settings, all public values) are kept in
 # state/relay-settings.json, so later commands recreate the relay the same

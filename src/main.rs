@@ -7,8 +7,10 @@ mod checker;
 mod config;
 mod db;
 mod delivery;
+mod directory;
 mod limits;
 mod login_helper;
+mod members;
 mod net;
 mod nostr;
 mod oidc;
@@ -19,6 +21,7 @@ mod revoke;
 mod rewrap;
 mod routes;
 mod rules;
+mod scim;
 mod seal;
 mod signing;
 #[cfg(test)]
@@ -92,6 +95,23 @@ enum Cmd {
     Users(UsersCmd),
     #[command(subcommand)]
     Agents(AgentsCmd),
+    /// The company's directory and the member lists (DESIGN.md section 19).
+    #[command(subcommand)]
+    Directory(DirectoryCmd),
+}
+
+#[derive(Subcommand)]
+enum DirectoryCmd {
+    /// Every key that was to go on or come off a member list: one JSON
+    /// object per line, oldest first.
+    Log,
+    /// After a restore and `recover`, when the directory won't send everybody
+    /// again: keep the member lists by what the restored data says.
+    Confirm {
+        /// Whoever has left since the backup is switched off or blocked here.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -214,8 +234,11 @@ async fn main() -> Result<()> {
         }
         Cmd::Status => status(&cfg, &sealer, &pool).await,
         Cmd::Recover => {
-            let (accounts, commands) = revoke::recover(&pool, &cfg, &sealer).await?;
+            let (accounts, commands, held) = revoke::recover(&pool, &cfg, &sealer).await?;
             println!("recover: {accounts} accounts revoked, {commands} relay commands queued, signing keys replaced, database recorded");
+            if held > 0 && cfg.directory.is_some() {
+                println!("directory: what this data says about {held} people changes no member list yet. Go on with \"After restoring a backup\" in OPERATORS.md, up to `directory confirm --yes`");
+            }
             Ok(())
         }
         Cmd::AdoptDatabase { yes } => {
@@ -246,6 +269,25 @@ async fn main() -> Result<()> {
         Cmd::Keys(k) => keys_cmd(k, &cfg, &sealer, &pool).await,
         Cmd::Users(u) => users_cmd(u, &cfg, &pool).await,
         Cmd::Agents(a) => agents_cmd(a, &cfg, &pool).await,
+        Cmd::Directory(DirectoryCmd::Confirm { yes }) => {
+            if !yes {
+                bail!("this puts everybody the restored data lists as active back on the member lists. First switch off in the directory, or block here, whoever has left since the backup, then run it again with --yes");
+            }
+            println!(
+                "confirmed: {} people; a running server compares the member lists within seconds",
+                directory::confirm(&pool).await?
+            );
+            Ok(())
+        }
+        Cmd::Directory(DirectoryCmd::Log) => {
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            directory::print_log(&pool, &cfg, &mut out).await?;
+            match out.flush() {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -297,6 +339,7 @@ async fn build_app(cfg: Config, sealer: seal::Sealer, pool: sqlx::PgPool, refusi
         recogniser,
         proxies,
         rules_fingerprint,
+        due: tokio::sync::watch::channel(()).0,
     }))
 }
 
@@ -307,6 +350,7 @@ async fn prepare(app: &AppState) -> Result<()> {
     signing::ensure_keys(&app.pool, &app.sealer).await?;
     let set = signing::load(&app.pool, &app.sealer).await.context("opening the signing keys")?;
     *app.keys.write().await = set;
+    directory::prepare(app).await.context("bringing the directory's record up to date")?;
     // Accounts judged by other rules, before anything more is issued
     // (DESIGN.md section 10). If this fails, each is judged at its next request.
     if let Err(e) = checker::after_rules_change(app).await {
@@ -413,8 +457,12 @@ async fn serve(cfg: Config, sealer: seal::Sealer, pool: sqlx::PgPool, refusing: 
     for relay in app.cfg.relays.iter().map(|r| r.url.clone()) {
         let a = app.clone();
         tokio::spawn(async move {
+            let mut due = a.due.subscribe();
             loop {
-                tokio::time::sleep(Duration::from_secs(tick)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(tick)) => {}
+                    _ = due.changed() => {}
+                }
                 while !a.refusing() {
                     match delivery::round(&a, &relay).await {
                         Ok(true) => {}
@@ -427,6 +475,11 @@ async fn serve(cfg: Config, sealer: seal::Sealer, pool: sqlx::PgPool, refusing: 
                 }
             }
         });
+    }
+    // Each member list, sent to and compared on its own (DESIGN.md section 19).
+    for relay in app.cfg.member_lists().map(|r| r.url.clone()) {
+        tokio::spawn(members::worker(app.clone(), relay.clone()));
+        tokio::spawn(members::comparer(app.clone(), relay));
     }
     let a = app.clone();
     tokio::spawn(async move {
@@ -611,6 +664,28 @@ async fn check_config(cfg: &Config, sealer: &seal::Sealer) -> Result<()> {
             },
             Err(e) => println!("relay {}: its information document could not be read: {e}", r.url),
         }
+        match (r.operator(), &cfg.directory) {
+            (None, None) => {}
+            (None, Some(_)) => println!(
+                "member list {}: kept by hand, since community_id, operator_origin and operator_key_file are not set",
+                r.url
+            ),
+            (Some(_), None) => println!("warning: member list {}: its settings do nothing without a [directory] section", r.url),
+            (Some(_), Some(_)) => match members::probe(&http, r).await {
+                Ok(()) => println!("member list {}: OK", r.url),
+                Err(e) => println!("warning: member list {}: {e}", r.url),
+            },
+        }
+    }
+    if let Some(d) = &cfg.directory {
+        println!(
+            "directory: {}, {} token{}, matched by the claim {}, member lists compared every {} s",
+            cfg.endpoint("/scim/v2"),
+            d.token_files.len(),
+            if d.token_files.len() == 1 { "" } else { "s" },
+            d.match_claim,
+            d.compare_interval_seconds
+        );
     }
     if unsettled {
         bail!("refresh_tokens is not set and cannot be settled: the server will not start");
@@ -673,7 +748,13 @@ fn print_desktop_descriptor(cfg: &Config, organization: Option<&str>) {
     }
     println!("{d}");
     eprintln!("First run: in an unchanged desktop app, a person with no key yet cannot get in through this server (DESIGN.md section 12).");
-    eprintln!("Membership: signing in does not make anyone a member. Invite each new key from the community's admin account.");
+    if cfg.member_lists().next().is_some() {
+        eprintln!("Membership: whom the directory lists is put on the member lists at their first assertion. Invite anyone else from the community's admin account.");
+    } else {
+        eprintln!(
+            "Membership: signing in does not make anyone a member. Invite each new key from the community's admin account."
+        );
+    }
 }
 
 fn print_relay_env(cfg: &Config) {
@@ -698,7 +779,13 @@ fn print_relay_env(cfg: &Config) {
     println!("BUZZ_NIP_FI_ISSUERS={issuers}");
     println!("BUZZ_NIP_FI_COMMUNITIES={}", json!(communities));
     eprintln!("If this relay lets people schedule messages, turn watch_signed_out on here too (DESIGN.md sections 10 and 11).");
-    eprintln!("RELAY_OWNER_PUBKEY stays the community admin's own key, which signs in like anyone else. This server holds no Nostr key of its own.");
+    eprintln!("RELAY_OWNER_PUBKEY stays the community admin's own key, which signs in like anyone else.");
+    let operators: Vec<String> = cfg.relays.iter().filter_map(|r| r.operator()).map(|o| o.keys.pubkey()).collect();
+    if operators.is_empty() {
+        eprintln!("This server holds no Nostr key of its own.");
+    } else {
+        eprintln!("For the member lists, each relay also needs RELAY_OPERATOR_API_ORIGIN, the operator_origin set here, and this server's operator key in RELAY_OPERATOR_PUBKEYS: {} (DESIGN.md section 19).", operators.join(", "));
+    }
 }
 
 async fn status(cfg: &Config, sealer: &seal::Sealer, pool: &sqlx::PgPool) -> Result<()> {
@@ -747,6 +834,9 @@ async fn status(cfg: &Config, sealer: &seal::Sealer, pool: &sqlx::PgPool) -> Res
         sqlx::query_as("select status, count(*) from accounts group by 1 order by 1").fetch_all(pool).await?;
     for (s, n) in counts {
         println!("accounts {s}: {n}");
+    }
+    for line in directory::status_lines(pool, cfg).await? {
+        println!("{line}");
     }
     let rows: Vec<(i64, String, String, i64, Option<i64>, i32, Option<String>, Option<i64>, i64)> = sqlx::query_as(
         "select id, relay_url, target_pubkey, until_at, revoke_through, attempts, last_result, delivered_at, created_at
@@ -961,7 +1051,13 @@ async fn users_cmd(u: UsersCmd, cfg: &Config, pool: &sqlx::PgPool) -> Result<()>
                 show(a, cfg);
             }
         }
-        UsersCmd::Show { who } => show(&find_account(pool, &who).await?, cfg),
+        UsersCmd::Show { who } => {
+            let a = find_account(pool, &who).await?;
+            show(&a, cfg);
+            if let Some(line) = directory::show_line(pool, cfg, &a).await? {
+                println!("{line}");
+            }
+        }
         UsersCmd::Revoke { who } => {
             let a = find_account(pool, &who).await?;
             let o = revoke::revoke(pool, cfg, a.id, revoke::Kind::Revoke, actor).await?;
@@ -974,7 +1070,7 @@ async fn users_cmd(u: UsersCmd, cfg: &Config, pool: &sqlx::PgPool) -> Result<()>
         }
         UsersCmd::Unblock { who } => {
             let a = find_account(pool, &who).await?;
-            revoke::unblock(pool, a.id, actor).await?;
+            revoke::unblock(pool, cfg, a.id, actor).await?;
             println!("unblocked {}", a.id);
         }
         UsersCmd::Unlink { who } => {

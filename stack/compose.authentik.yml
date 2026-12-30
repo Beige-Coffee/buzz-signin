@@ -1,0 +1,56 @@
+# authentik, a directory of somebody else's making, for
+# tests/authentik_checks.py: it signs people in and tells the server over SCIM
+# who joins and who leaves. The script adds this file to compose.yml.
+#
+# authentik's network has no way out. It reaches the sign-in server through
+# the proxy, and nothing else.
+x-authentik: &authentik
+  # 2026.11.1
+  image: ghcr.io/goauthentik/server@sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d
+  pull_policy: ${PULL_POLICY:-missing}
+  depends_on:
+    authentik-db: {condition: service_healthy}
+  environment:
+    AUTHENTIK_SECRET_KEY: ${BSITEST_AUTHENTIK_KEY:?run ./stack.sh up}
+    AUTHENTIK_BOOTSTRAP_PASSWORD: ${BSITEST_AUTHENTIK_KEY:?run ./stack.sh up}
+    AUTHENTIK_BOOTSTRAP_TOKEN: ${BSITEST_AUTHENTIK_KEY:?run ./stack.sh up}
+    AUTHENTIK_POSTGRESQL__HOST: authentik-db
+    AUTHENTIK_POSTGRESQL__PASSWORD: ${BSITEST_AUTHENTIK_KEY:?run ./stack.sh up}
+    AUTHENTIK_WEB__BASE_URL: https://authentik.test:9444
+    AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    AUTHENTIK_DISABLE_STARTUP_ANALYTICS: "true"
+    AUTHENTIK_OUTPOSTS__DISCOVER: "false"
+    REQUESTS_CA_BUNDLE: /pki/ca.crt
+  volumes: [bsitest-pki:/pki:ro]
+  networks: [closed]
+
+services:
+  authentik-db:
+    image: postgres:17-alpine
+    pull_policy: ${PULL_POLICY:-missing}
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${BSITEST_AUTHENTIK_KEY:?run ./stack.sh up}
+    tmpfs: ["/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authentik -d authentik -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [closed]
+
+  authentik:
+    <<: *authentik
+    command: server
+
+  authentik-worker:
+    <<: *authentik
+    command: worker
+
+  proxy:
+    networks:
+      closed: {aliases: [signin.test]}
+
+networks:
+  closed: {internal: true}

@@ -39,11 +39,22 @@ pub struct App {
     pub proxies: crate::proxies::Proxies,
     /// `rules::fingerprint` of the rules this process judges by.
     pub rules_fingerprint: String,
+    /// Tells the workers that send to relays that something new is due
+    /// (`wake`).
+    pub due: tokio::sync::watch::Sender<()>,
 }
 
 pub type AppState = Arc<App>;
 
 impl App {
+    /// With a directory, the workers that send to relays start on what is new
+    /// at once (DESIGN.md section 19). Without one they keep to their timers.
+    pub fn wake(&self) {
+        if self.cfg.directory.is_some() {
+            self.due.send_replace(());
+        }
+    }
+
     /// Writes this process's counters for `status` (DESIGN.md section 14), one row
     /// per process. Only this timer writes them: a request changes numbers
     /// in memory alone.
@@ -162,11 +173,16 @@ pub struct Account {
     pub last_check_rules: Option<String>,
     /// The deadline of a refused token whose refusal is held (DESIGN.md section 10).
     pub refusal_held_until: Option<i64>,
+    pub provider_issuer: String,
+    /// The value the directory's `externalId` is compared with, and the claim
+    /// it came from (DESIGN.md section 19).
+    pub match_claim: Option<String>,
+    pub match_value: Option<String>,
 }
 
 pub const ACCOUNT_COLS: &str = "id, email, status, nostr_pubkey, auth_counter, latest_iat, latest_exp, \
     cutoff, last_check_at, fresh_login_after, (refresh_sealed is not null) as has_refresh, last_check_rules, \
-    refusal_held_until";
+    refusal_held_until, provider_issuer, match_claim, match_value";
 
 pub async fn lock_account(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Option<Account>, sqlx::Error> {
     sqlx::query_as::<_, Account>(&format!("select {ACCOUNT_COLS} from accounts where id = $1 for update"))
@@ -274,6 +290,19 @@ mod tests {
         *t.app.keys.write().await = a_set(2, &[("active", None), ("standby", None)]);
         t.app.refresh_keys(2).await.expect("the load is tried again later");
         assert_eq!(t.reached(), 3, "tried again");
+    }
+
+    #[tokio::test]
+    async fn without_a_directory_the_senders_keep_to_their_timers() {
+        let mut app = TestApp::new().await.app;
+        let woken = |app: &App| {
+            let due = app.due.subscribe();
+            app.wake();
+            due.has_changed().expect("the sender is there")
+        };
+        assert!(woken(&app));
+        Arc::get_mut(&mut app).expect("nobody else has it").cfg.directory = None;
+        assert!(!woken(&app));
     }
 
     #[test]

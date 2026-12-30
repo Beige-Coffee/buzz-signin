@@ -51,6 +51,7 @@ IMAGE = "rust:1.98.1-bookworm"  # the server's own image, which has curl
 P, C = "10.231.19.250", "10.231.19.60"
 SESSION = "http://signin:8080/v1/session"
 LOGOUT = "http://signin:8080/v1/auth/logout"
+ASSERTION = "http://signin:8080/v1/identity/assertions"
 AGENT_GRANT, AGENT_ASSERTION = "http://signin:8080/v1/nip-fi/agent-grant", "http://signin:8080/v1/nip-fi/agent-assertion"
 FORM, JSON = "Content-Type: application/x-www-form-urlencoded", "Content-Type: application/json"
 ALLOWANCE = 120  # failed_credentials, burst, the default (src/config.rs)
@@ -123,13 +124,15 @@ def flood(address, header=None):
     return run(address, [("GET", SESSION, made_up()) for _ in range(FLOOD)], header)
 
 
-def refused(address, header, *request):
+def refused(address, header, make):
     """The answer from an address whose allowance is used up: made-up tokens
     first take what refilled since (two a second), then the request checked,
     then one more made-up token. When that one doesn't get 429, the
     allowance refilled in between, and the check is tried again, up to four
-    times."""
+    times. `make` gives the request, a new one for each try, because the
+    server takes a proof only once."""
     for _ in range(4):
+        request = make()
         *_, a, after = run(address, [("GET", SESSION, made_up()) for _ in range(10)] + [request]
                            + [("GET", SESSION, made_up())], header)
         if after[0] == 429:
@@ -204,20 +207,20 @@ async def main():
 
     # Through a trusted proxy that names the client: counted under it.
     counted_part(f"P naming {X}", P, xff + X)
-    st, ra, _ = refused(P, xff + X, "GET", SESSION, token)
+    st, ra, _ = refused(P, xff + X, lambda: ("GET", SESSION, token))
     note(f"{X}, over its allowance: a valid session is not refused for the made-up ones: 200", 200, st)
     note(f"{X}: nor on the assertion route, which asks for the proof this request lacks: 400", 400,
-         refused(P, xff + X, "POST", "http://signin:8080/v1/identity/assertions", token)[0])
+         refused(P, xff + X, lambda: ("POST", ASSERTION, token))[0])
     note(f"{X}: a made-up session is refused there: 429", 429,
-         refused(P, xff + X, "POST", "http://signin:8080/v1/identity/assertions", "bsi_s_" + made_up())[0])
+         refused(P, xff + X, lambda: ("POST", ASSERTION, "bsi_s_" + made_up()))[0])
     note(f"{X}: a real agent grant gets its assertion: 200", 200,
-         refused(P, xff + X, *agent_assertion(a1, agents_grant))[0])
+         refused(P, xff + X, lambda: agent_assertion(a1, agents_grant))[0])
     note(f"{X}: a made-up one is refused: 429", 429,
-         refused(P, xff + X, *agent_assertion(a1, "bsi_g_" + made_up()))[0])
+         refused(P, xff + X, lambda: agent_assertion(a1, "bsi_g_" + made_up()))[0])
     note(f"{X}: a real session gets another agent its grant: 200", 200,
-         refused(P, xff + X, *agent_grant(a2, token, attestation(owner, a2.pubkey)))[0])
+         refused(P, xff + X, lambda: agent_grant(a2, token, attestation(owner, a2.pubkey)))[0])
     note(f"{X}: a made-up one is refused: 429", 429,
-         refused(P, xff + X, *agent_grant(a2, "bsi_s_" + made_up(), attestation(owner, a2.pubkey)))[0])
+         refused(P, xff + X, lambda: agent_grant(a2, "bsi_s_" + made_up(), attestation(owner, a2.pubkey)))[0])
     y = run(P, [("GET", SESSION, token), ("GET", SESSION, made_up())], xff + Y)
     note(f"{Y}, behind the same proxy, has its own allowance: the session 200, a made-up token 401",
          [200, 401], [a[0] for a in y])
@@ -245,10 +248,12 @@ async def main():
     note(f"{V}: at least the {ALLOWANCE} at once are read and get 204, and every other one 429", (True, FLOOD),
          (ALLOWANCE <= t.get("204", 0) < FLOOD, t.get("204", 0) + t.get("429", 0)))
     note(f"{V}: a session check from there with a made-up one is refused too: 429", 429,
-         refused(P, xff + V, "GET", SESSION, "bsi_s_" + made_up())[0])
-    note(f"{V}: and with a valid one it isn't: 200", 200, refused(P, xff + V, "GET", SESSION, token)[0])
-    spare = (await sc.sign_in("failcheck")).session_token
-    note(f"{V}: a real sign-out from there: 204", 204, refused(P, xff + V, "POST", LOGOUT, spare)[0])
+         refused(P, xff + V, lambda: ("GET", SESSION, "bsi_s_" + made_up()))[0])
+    note(f"{V}: and with a valid one it isn't: 200", 200, refused(P, xff + V, lambda: ("GET", SESSION, token))[0])
+    # One for each try, because a sign-out ends the session.
+    spares = [(await sc.sign_in("failcheck")).session_token for _ in range(4)]
+    spare = spares[-1]
+    note(f"{V}: a real sign-out from there: 204", 204, refused(P, xff + V, lambda: ("POST", LOGOUT, spares.pop()))[0])
     note(f"{V}: and that session has ended: 401", 401, run(P, [("GET", SESSION, spare)], xff + Y)[0][0])
 
     # Refused before the database read: with every statement logged for a

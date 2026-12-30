@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod assertion;
 pub mod login;
+pub mod scim;
 pub mod session;
 
 use crate::api::{self, Auth};
@@ -14,7 +15,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 use http_body::{Frame, SizeHint};
 use std::net::SocketAddr;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 pub fn router(app: AppState) -> Router {
-    Router::new()
+    let mut routes = Router::new()
         .route("/v1/login/start", get(login::start))
         .route("/oidc/callback", get(login::callback))
         .route("/v1/login/continue", post(login::confirm))
@@ -37,9 +38,16 @@ pub fn router(app: AppState) -> Router {
         .route("/v1/auth/logout", post(session::logout))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .layer(middleware::from_fn_with_state(app.clone(), guard))
-        .with_state(app)
+        .route("/readyz", get(readyz));
+    // The directory's routes exist only where there is one (DESIGN.md
+    // section 19). One handler takes them all, so that the token comes first.
+    if app.cfg.directory.is_some() {
+        routes = routes
+            .route("/scim/v2", any(scim::handle))
+            .route("/scim/v2/", any(scim::handle))
+            .route("/scim/v2/{*rest}", any(scim::handle));
+    }
+    routes.layer(middleware::from_fn_with_state(app.clone(), guard)).with_state(app)
 }
 
 fn text(status: StatusCode, body: &'static str) -> Response {
@@ -77,8 +85,9 @@ fn browser_route(path: &str) -> bool {
     matches!(path, "/v1/login/start" | "/oidc/callback" | "/v1/login/continue")
 }
 
-/// The routes that check a session or an agent grant against the database.
-/// The agent grant carries its session in the body.
+/// The routes that check a session or an agent grant against the database,
+/// and the directory's, which check its token. The agent grant carries its
+/// session in the body.
 fn credential_route(path: &str) -> bool {
     matches!(
         path,
@@ -88,7 +97,7 @@ fn credential_route(path: &str) -> bool {
             | "/v1/nip-fi/agent-revoke"
             | "/v1/nip-fi/agent-assertion"
             | "/v1/auth/logout"
-    )
+    ) || path.starts_with("/scim/v2")
 }
 
 /// What a request is counted against (DESIGN.md section 14). Sign-out is
@@ -187,10 +196,12 @@ async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Respons
     let early = if header_bytes > 16 * 1024 {
         Some(text(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large\n"))
     } else if let Some((class, wait)) = over_limit(&app, &path, &req, client.map(|c| c.0), failures) {
-        // These two are an address's, and an office shares one: they refuse
-        // made-up credentials, and never one that this server gave out.
+        // These two are an address's, and an office shares one, or every
+        // company with the same directory service: they refuse made-up
+        // credentials, and never one that this server gave out, nor the
+        // directory's token.
         let shared = matches!(class, Class::Logout | Class::Failed) && !refused();
-        if shared && recognised(&app, &path, named(&app, &path, &req)).await {
+        if shared && (scim::known(&app, req.headers()) || recognised(&app, &path, named(&app, &path, &req)).await) {
             None
         } else if shared && path == "/v1/nip-fi/agent-grant" {
             req.extensions_mut().insert(OutOfFailures(wait));
@@ -497,6 +508,39 @@ mod tests {
             .append_pair("agent_pubkey", &agent.pubkey())
             .append_pair("owner_attestation", "{}")
             .finish()
+    }
+
+    #[tokio::test]
+    async fn the_directorys_token_comes_first_and_a_wrong_one_counts_as_failed() {
+        let t = TestApp::new().await;
+        let ask = async |from: &str, method: Method, path: &str, token: Option<&str>| {
+            let bearer = token.map(|t| format!("Bearer {t}"));
+            let headers: Vec<(&str, &str)> = bearer.iter().map(|b| ("authorization", b.as_str())).collect();
+            let r = t.ask(from, method, path, &headers, "{").await;
+            let status = r.status().as_u16();
+            (status, axum::body::to_bytes(r.into_body(), 4096).await.unwrap())
+        };
+        let refused = ask("192.0.2.1", Method::GET, "/scim/v2/Users", None).await;
+        assert_eq!(refused.0, 401);
+        // Two from one address, whatever they ask, and then that address waits.
+        assert_eq!(ask("192.0.2.1", Method::POST, "/scim/v2/nothing", Some("guess")).await, refused);
+        assert_eq!(ask("192.0.2.1", Method::GET, "/scim/v2", Some("guess")).await.0, 429);
+        assert_eq!(ask("192.0.2.2", Method::DELETE, "/scim/v2/Users/x", Some("the-directorys-toke")).await, refused);
+        assert_eq!(t.reached(), 0, "none of them reached the database");
+        for token in ["older", crate::test_app::DIRECTORY_TOKEN] {
+            // The address with the wrong ones holds up no right one.
+            assert_eq!(ask("192.0.2.1", Method::GET, "/scim/v2/ServiceProviderConfig", Some(token)).await.0, 200);
+            assert_eq!(ask("192.0.2.1", Method::GET, "/scim/v2/ServiceProviderConfig", Some("guess")).await.0, 429);
+            assert_eq!(ask("192.0.2.3", Method::GET, "/scim/v2/ServiceProviderConfig", Some(token)).await.0, 200);
+            assert_eq!(ask("192.0.2.3", Method::GET, "/scim/v2/nothing", Some(token)).await.0, 404);
+            assert_eq!(ask("192.0.2.3", Method::POST, "/scim/v2/Users", Some(token)).await.0, 400);
+        }
+        assert_eq!(t.reached(), 0);
+        assert_eq!(
+            ask("192.0.2.3", Method::GET, "/scim/v2/Users", Some("older")).await.0,
+            503,
+            "the database doesn't answer here"
+        );
     }
 
     #[tokio::test]

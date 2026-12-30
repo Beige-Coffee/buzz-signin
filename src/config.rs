@@ -88,6 +88,37 @@ pub struct Config {
     pub oidc: Oidc,
     pub access: Access,
     pub relays: Vec<Relay>,
+    /// Directory sync (DESIGN.md section 19). Left out, there is none.
+    pub directory: Option<Directory>,
+}
+
+/// The company's directory, which tells this server over SCIM who joins and
+/// who leaves (DESIGN.md section 19).
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Directory {
+    /// Files that each hold one bearer token. Any of them is good, so a
+    /// token can be changed without a gap.
+    pub token_files: Vec<PathBuf>,
+    /// The claim of the ID token that equals the directory's `externalId`.
+    #[serde(default = "d_match_claim")]
+    pub match_claim: String,
+    /// How often each member list is read and compared.
+    #[serde(default = "d_compare")]
+    pub compare_interval_seconds: u64,
+    /// The SHA-256 of each token, read from `token_files` at start.
+    #[serde(skip)]
+    pub token_hashes: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Directory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Directory")
+            .field("token_files", &self.token_files)
+            .field("match_claim", &self.match_claim)
+            .field("compare_interval_seconds", &self.compare_interval_seconds)
+            .finish()
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -234,7 +265,7 @@ pub struct Rate {
     pub per_minute: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Relay {
     /// The canonical `wss://host[:port]` form NIP-FA requires.
@@ -244,6 +275,54 @@ pub struct Relay {
     pub command_url: Option<String>,
     /// An extra certificate authority for this relay's public address.
     pub ca_file: Option<PathBuf>,
+    /// The three settings for keeping this relay's member list (DESIGN.md
+    /// section 19): all of them or none. The community's id at the relay;
+    pub community_id: Option<uuid::Uuid>,
+    /// the relay's `RELAY_OPERATOR_API_ORIGIN`, which requests are signed for;
+    pub operator_origin: Option<String>,
+    /// and a file with an operator's Nostr secret key, 64 hex characters.
+    pub operator_key_file: Option<PathBuf>,
+    /// The key from `operator_key_file`, read at start.
+    #[serde(skip)]
+    pub operator_key: Option<crate::nostr::NostrKeys>,
+}
+
+/// What it takes to change a relay's member list.
+#[derive(Clone, Copy)]
+pub struct Operator<'a> {
+    pub community: uuid::Uuid,
+    pub origin: &'a str,
+    pub keys: &'a crate::nostr::NostrKeys,
+}
+
+impl Relay {
+    /// The settings for this relay's member list, when it has them.
+    pub fn operator(&self) -> Option<Operator<'_>> {
+        match (self.community_id, &self.operator_origin, &self.operator_key) {
+            (Some(community), Some(origin), Some(keys)) => Some(Operator { community, origin, keys }),
+            _ => None,
+        }
+    }
+
+    /// All three settings or none, and an origin written as the relay has it.
+    fn check_operator(&self) -> Result<()> {
+        let settings = [
+            ("community_id", self.community_id.is_some()),
+            ("operator_origin", self.operator_origin.is_some()),
+            ("operator_key_file", self.operator_key_file.is_some()),
+        ];
+        let named = |set: bool| settings.iter().filter(|s| s.1 == set).map(|s| s.0).collect::<Vec<_>>().join(" and ");
+        if settings.iter().any(|s| s.1) && !settings.iter().all(|s| s.1) {
+            bail!("relay {} sets {} but is missing {}: its member list needs all three", self.url, named(true), named(false));
+        }
+        if let Some(o) = &self.operator_origin {
+            check_command_url(o).with_context(|| format!("operator_origin {o} of relay {}", self.url))?;
+            if o.ends_with('/') {
+                bail!("operator_origin {o} of relay {} must have no trailing slash", self.url);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn d_principal() -> String {
@@ -309,6 +388,12 @@ fn d_rate_failed() -> Rate {
 fn d_max_tracked() -> usize {
     50_000
 }
+fn d_match_claim() -> String {
+    "sub".into()
+}
+fn d_compare() -> u64 {
+    3600
+}
 fn d_preset() -> String {
     "generic".into()
 }
@@ -328,20 +413,24 @@ impl Oidc {
             self.client_secret = env_value;
             return Ok(());
         };
-        let raw = zeroize::Zeroizing::new(
-            std::fs::read(&path).with_context(|| format!("reading the client secret file {}", path.display()))?,
-        );
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| anyhow::anyhow!("the client secret file {} is not text", path.display()))?
-            .trim();
-        if text.is_empty() {
-            bail!("the client secret file {} is empty", path.display());
-        }
-        self.client_secret = Some(text.to_string());
+        self.client_secret = Some(read_secret_text("client secret", &path)?.to_string());
         self.client_secret_file = Some(path);
         Ok(())
     }
 }
+
+/// The text in a secret file, with whitespace around it trimmed. The file's
+/// name is the only thing about it an error ever says.
+fn read_secret_text(what: &str, path: &std::path::Path) -> Result<zeroize::Zeroizing<String>> {
+    let raw =
+        zeroize::Zeroizing::new(std::fs::read(path).with_context(|| format!("reading the {what} file {}", path.display()))?);
+    let text = std::str::from_utf8(&raw).map_err(|_| anyhow::anyhow!("the {what} file {} is not text", path.display()))?.trim();
+    if text.is_empty() {
+        bail!("the {what} file {} is empty", path.display());
+    }
+    Ok(zeroize::Zeroizing::new(text.to_string()))
+}
+
 /// What `refresh_tokens` left unset comes to, by the scopes the provider's
 /// discovery document lists: `required` where `offline_access` is one, which
 /// is how the `generic` preset asks for a refresh token; nothing for any
@@ -371,7 +460,31 @@ impl Config {
             cfg.oidc.refresh_tokens = "required".into();
         }
         cfg.validate()?;
+        cfg.read_directory_secrets()?;
         Ok(cfg)
+    }
+
+    /// The directory's tokens and the operators' keys, once, at start.
+    fn read_directory_secrets(&mut self) -> Result<()> {
+        if let Some(d) = &mut self.directory {
+            for path in &d.token_files {
+                let token = read_secret_text("directory token", path)?;
+                if token.contains(char::is_whitespace) {
+                    bail!("the directory token file {} must hold one token and nothing else", path.display());
+                }
+                d.token_hashes.push(crate::app::hash(&token));
+            }
+        }
+        for r in &mut self.relays {
+            if let Some(path) = &r.operator_key_file {
+                let text = read_secret_text("operator key", path)?;
+                let keys = crate::nostr::NostrKeys::from_hex(&text).with_context(|| {
+                    format!("the operator key file {} must hold a Nostr secret key as 64 hex characters", path.display())
+                })?;
+                r.operator_key = Some(keys);
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -400,9 +513,21 @@ impl Config {
             if let Some(c) = &r.command_url {
                 check_command_url(c).with_context(|| format!("command_url {c} of relay {}", r.url))?;
             }
+            r.check_operator()?;
         }
         if self.relays.is_empty() {
             bail!("at least one relay is required");
+        }
+        if let Some(d) = &self.directory {
+            if d.token_files.is_empty() {
+                bail!("[directory] token_files must name at least one file");
+            }
+            if d.match_claim.trim().is_empty() {
+                bail!("[directory] match_claim must name a claim of the ID token");
+            }
+            if d.compare_interval_seconds == 0 {
+                bail!("[directory] compare_interval_seconds must be at least 1");
+            }
         }
         crate::proxies::Proxies::new(&self.trusted_proxies, &self.client_address_header)?;
         let r = &self.rate_limits;
@@ -436,6 +561,12 @@ impl Config {
 
     pub fn relay(&self, url: &str) -> Option<&Relay> {
         self.relays.iter().find(|r| r.url == url)
+    }
+
+    /// The relays whose member lists this server keeps: with a directory,
+    /// those that have the three settings.
+    pub fn member_lists(&self) -> impl Iterator<Item = &Relay> {
+        self.relays.iter().filter(|r| self.directory.is_some() && r.operator().is_some())
     }
 
     pub fn endpoint(&self, path: &str) -> String {
@@ -683,12 +814,39 @@ mod tests {
         let mut c: Config = toml::from_str(include_str!("../stack/signin.toml")).unwrap();
         c.master_secret_files = vec!["/data/master.bin".into()];
         c.validate().expect("the stack's own configuration");
-        let again = Relay { url: c.relays[0].url.clone(), command_url: None, ca_file: None };
+        let again = Relay { url: c.relays[0].url.clone(), ..Default::default() };
         c.relays.push(again);
         assert!(c.validate().unwrap_err().to_string().contains("listed twice"));
         c.relays.pop();
         c.relays[0].command_url = Some("relay:3000".into());
         assert!(c.validate().is_err(), "an address without http://");
+    }
+
+    #[test]
+    fn a_member_list_needs_all_three_settings_or_none() {
+        let with = |settings: &str| {
+            let text = include_str!("../stack/signin.toml");
+            let mut c: Config = toml::from_str(&format!("{text}\n{settings}")).unwrap();
+            c.master_secret_files = vec!["/data/master.bin".into()];
+            c.validate().map_err(|e| format!("{e:#}"))
+        };
+        let id = "community_id = \"0f8f3c52-6a51-4c37-9a5b-6f0d1c2b3a4d\"\n";
+        let origin = "operator_origin = \"https://admin.buzz.example.com\"\n";
+        let key = "operator_key_file = \"/k\"\n";
+        assert_eq!(with(""), Ok(()));
+        assert_eq!(with(&format!("{id}{origin}{key}")), Ok(()));
+        assert!(with(&format!("{id}{key}")).unwrap_err().contains("missing operator_origin"));
+        assert!(with(origin).unwrap_err().contains("missing community_id and operator_key_file"));
+        assert!(with(&format!("{id}{key}operator_origin = \"https://admin.buzz.example.com/\"")).is_err());
+        let directory = |d: &str| with(&format!("[directory]\n{d}"));
+        assert_eq!(directory("token_files = [\"/t\"]\ncompare_interval_seconds = 1"), Ok(()));
+        for bad in [
+            "token_files = []",
+            "token_files = [\"/t\"]\ncompare_interval_seconds = 0",
+            "token_files = [\"/t\"]\nmatch_claim = \" \"",
+        ] {
+            assert!(directory(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

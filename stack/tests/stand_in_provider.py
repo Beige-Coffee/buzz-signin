@@ -45,6 +45,7 @@ PERSON = {
     "end_tokens": False,    # ends every refresh token given so far
     "refresh_id_token": "good",  # or "none", or "wrong": one for another client
     "logged_in_at": None,   # when their browser logged in here, or just now
+    "extra": {},            # more claims for the ID token
 }
 LOCK = threading.Lock()
 PEOPLE, CODES, TOKENS, COUNTS = {}, {}, {}, {}
@@ -105,7 +106,7 @@ def sign(claims):
 def id_token(sub, client, nonce=None, scope=SCOPES):
     now, person = int(time.time()), PEOPLE[sub]
     claims = {"iss": ISSUER, "sub": sub, "aud": client, "iat": now, "exp": now + 300,
-              "auth_time": person["logged_in_at"] or now}
+              "auth_time": person["logged_in_at"] or now, **person["extra"]}
     if person["email_in_id_token"] and "email" in scope.split():
         claims["email"] = person["email"]
         if person["verified_in_id_token"]:
@@ -236,5 +237,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    ThreadingHTTPServer.request_queue_size = 128  # many people at once
     print(f"stand-in provider on {ISSUER}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

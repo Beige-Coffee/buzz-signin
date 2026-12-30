@@ -35,7 +35,13 @@ rules = [{ email_domains = ["team.test"] }]
 
 [[relays]]
 url = "wss://relay.test"
+
+[directory]
+token_files = ["/not/read/here"]
 "#;
+
+/// The directory's token.
+pub const DIRECTORY_TOKEN: &str = "the-directorys-token";
 
 pub struct TestApp {
     pub app: AppState,
@@ -66,7 +72,9 @@ impl TestApp {
             .username("nobody")
             .ssl_mode(sqlx::postgres::PgSslMode::Disable);
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(database);
-        let cfg = toml::from_str(CONFIG).expect("configuration");
+        let mut cfg: crate::config::Config = toml::from_str(CONFIG).expect("configuration");
+        cfg.directory.as_mut().expect("a directory").token_hashes =
+            vec![crate::app::hash("older"), crate::app::hash(DIRECTORY_TOKEN)];
         let sealer = crate::seal::Sealer::from_secret(zeroize::Zeroizing::new([7; 32]));
         let mut app = crate::build_app(cfg, sealer, pool, Arc::new(AtomicBool::new(false))).await.expect("app");
         Arc::get_mut(&mut app).expect("nobody else has it yet").recogniser = crate::recognise::tests::knowing(credentials).0;

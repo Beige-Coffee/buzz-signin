@@ -29,14 +29,26 @@ pub fn verify_schnorr(pubkey_hex: &str, msg32: &[u8; 32], sig_hex: &str) -> bool
     SECP256K1.verify_schnorr(&sig, &Message::from_digest(*msg32), &pk).is_ok()
 }
 
-/// A Nostr key, for the tests: the server holds no key of its own.
-#[cfg(test)]
+/// A Nostr key: an operator's, for a relay's member list (DESIGN.md section
+/// 19), and the tests' own. Printing it shows the public key alone.
+#[derive(Clone)]
 pub struct NostrKeys {
     keypair: secp256k1::Keypair,
 }
 
-#[cfg(test)]
+impl std::fmt::Debug for NostrKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NostrKeys({})", self.pubkey())
+    }
+}
+
 impl NostrKeys {
+    /// From a secret key as 64 hex characters.
+    pub fn from_hex(secret: &str) -> Option<NostrKeys> {
+        let raw = zeroize::Zeroizing::new(hex::decode(secret).ok()?);
+        Some(NostrKeys { keypair: secp256k1::Keypair::from_seckey_slice(SECP256K1, &raw).ok()? })
+    }
+    #[cfg(test)]
     pub fn generate() -> NostrKeys {
         NostrKeys { keypair: secp256k1::Keypair::new(SECP256K1, &mut rand::thread_rng()) }
     }
@@ -58,6 +70,19 @@ impl NostrKeys {
             "sig": hex::encode(sig.as_ref()),
         })
     }
+}
+
+/// An `Authorization` value for one request (NIP-98), with a nonce, so two
+/// requests alike in the same second have different ids.
+pub fn nip98_header(keys: &NostrKeys, method: &str, url: &str, body: Option<&[u8]>, now: i64) -> String {
+    use rand::RngCore;
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut tags = vec![json!(["u", url]), json!(["method", method]), json!(["nonce", hex::encode(nonce)])];
+    if let Some(b) = body {
+        tags.push(json!(["payload", hex::encode(Sha256::digest(b))]));
+    }
+    format!("Nostr {}", STANDARD.encode(keys.sign_event(27235, "", Value::Array(tags), now).to_string()))
 }
 
 #[derive(Debug)]
@@ -208,6 +233,19 @@ pub(crate) mod tests {
         assert!(verify_nip98_but_time(&p, url, body, &NostrKeys::generate().pubkey()).is_err());
         let unpadded = p.trim_end_matches('=').to_string();
         assert!(verify_nip98(&unpadded, url, body, &k.pubkey(), 1000).is_ok());
+    }
+
+    #[test]
+    fn a_request_this_server_signs_passes_the_check_of_one() {
+        let k = NostrKeys::from_hex(&"01".repeat(32)).expect("a key");
+        let (url, body) = ("https://admin.test/operator/communities/members", br#"{"action":"add"}"#);
+        let header = nip98_header(&k, "POST", url, Some(body), 1000);
+        assert!(verify_nip98(&header, url, body, &k.pubkey(), 1000).expect("good").has_nonce);
+        assert_ne!(header, nip98_header(&k, "POST", url, Some(body), 1000), "each has a nonce of its own");
+        assert_eq!(format!("{k:?}"), format!("NostrKeys({})", k.pubkey()), "never the secret key");
+        for bad in ["", "01", &"0".repeat(64), &"zz".repeat(32), &"01".repeat(33)] {
+            assert!(NostrKeys::from_hex(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -16,9 +16,13 @@ file, which makes a new random set for every fresh stack and writes it to
 import json
 import os
 import secrets
+import sys
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(STACK / "testbed" / "lib"))
+import nostr  # noqa: E402
+
 STATE = STACK / "state"
 FILE = STATE / "secrets.json"
 REALM = STACK / "keycloak" / "team-test-realm.json"
@@ -55,12 +59,20 @@ def new():
         "s3_secret_key": secrets.token_hex(16),
         "git_hook_secret": secrets.token_hex(32),
         "relay_private_key": secrets.token_hex(32),
+        # Directory sync: this server's key at the relay's operator API, and
+        # the directory's token here.
+        "operator_key": secrets.token_hex(32),
+        "directory_token": secrets.token_hex(32),
+        # authentik's own secrets (compose.authentik.yml), all the same one.
+        "authentik_key": secrets.token_hex(32),
     }
+    s["operator_pubkey"] = nostr.Keys(s["operator_key"]).pubkey
     STATE.mkdir(exist_ok=True)
     STATE.chmod(0o700)
     _write(FILE, json.dumps(s, indent=1) + "\n")
     _write(STATE / "compose.env", "".join(f"BSITEST_{k.upper()}={s[k]}\n" for k in (
-        "relay_db_password", "signin_db_password", "s3_secret_key", "git_hook_secret", "relay_private_key")))
+        "relay_db_password", "signin_db_password", "s3_secret_key", "git_hook_secret", "relay_private_key", "operator_pubkey",
+        "authentik_key")))
     _write(STATE / "oidc-client-secret", s["client_secrets"]["buzz-signin"] + "\n")
     for u in realm["users"]:
         if u["username"] in s["passwords"]:

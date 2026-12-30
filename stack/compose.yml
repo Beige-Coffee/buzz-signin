@@ -11,8 +11,8 @@
 # as in a deployment (DESIGN.md section 11).
 #
 # PULL_POLICY=never runs with local images only, pulling nothing.
-# RELAY_IMAGE picks the relay: by default a build of block/buzz's main branch
-# at a pinned commit; ghcr.io/block/buzz:0.3.0 for the release (DESIGN.md section 15).
+# RELAY_IMAGE picks the relay: by default Buzz's release 0.5.0, for example
+# ghcr.io/block/buzz:0.3.0 for the older one (DESIGN.md section 15).
 name: bsitest
 
 x-relay-env: &relay-env
@@ -91,7 +91,7 @@ services:
     networks: [inside]
 
   relay:
-    image: ${RELAY_IMAGE:-ghcr.io/block/buzz:sha-5414efb}
+    image: ${RELAY_IMAGE:-ghcr.io/block/buzz:0.5.0}
     pull_policy: ${PULL_POLICY:-missing}
     depends_on:
       relay-db: {condition: service_healthy}
@@ -110,6 +110,9 @@ services:
       # person's, testbed/people.py) and the settings that `buzz-signin print
       # relay-env` gives.
       RELAY_OWNER_PUBKEY: ${RELAY_OWNER_PUBKEY:?run ./stack.sh}
+      # The key that may change member lists (tests/directory_relay_checks.py).
+      RELAY_OPERATOR_API_ORIGIN: https://admin.relay.test:9444
+      RELAY_OPERATOR_PUBKEYS: ${BSITEST_OPERATOR_PUBKEY:?run ./stack.sh up}
       BUZZ_NIP_FI_MODE: enforce
       BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS: "86400"
       BUZZ_NIP_FI_ISSUERS: ${RELAY_NIP_FI_ISSUERS:?run ./stack.sh}
@@ -177,6 +180,7 @@ services:
       keycloak: {condition: service_healthy}
     extra_hosts:
       - "keycloak.test:10.231.19.10"
+      - "authentik.test:10.231.19.10"
     volumes:
       - bsitest-target:/target:ro
       # BSITEST_SIGNIN_TOML: another configuration, as tests/rules_change_checks.py

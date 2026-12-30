@@ -60,6 +60,10 @@ struct Attempt {
     verifier: String,
     nonce: String,
     start: i64,
+    /// `start` in milliseconds, for a leave within the same second
+    /// (`directory::has_left`). 0 in a cookie from before version 0.2.0.
+    #[serde(default)]
+    start_ms: i64,
     app_state: Option<String>,
     prompt_login: bool,
     /// This attempt has been to the provider for its consent screen already
@@ -281,6 +285,7 @@ pub async fn start(State(app): State<AppState>, req: Request) -> Response {
         verifier: rand_b64(32),
         nonce: rand_b64(16),
         start: 0,
+        start_ms: 0,
         app_state: app_state.clone(),
         prompt_login: q.get("prompt").map(|p| p == "login").unwrap_or(false),
         consent_asked: false,
@@ -298,10 +303,10 @@ pub async fn start(State(app): State<AppState>, req: Request) -> Response {
         return error_back(&app, &a, "invalid_request", &[]);
     };
     a.challenge = B64U.encode(challenge);
-    let Ok(start) = crate::db::now(&app.pool).await else {
+    let Ok(start_ms) = crate::db::now_ms(&app.pool).await else {
         return error_back(&app, &a, "temporarily_unavailable", &[]);
     };
-    a.start = start;
+    (a.start, a.start_ms) = (start_ms / 1000, start_ms);
     let id = rand_b64(16);
     let pkce = B64U.encode(Sha256::digest(a.verifier.as_bytes()));
     let request = AuthRequest {
@@ -359,6 +364,7 @@ async fn second_trip(app: &AppState, first: &Attempt, subject: &str, clear: Vec<
         verifier: rand_b64(32),
         nonce: rand_b64(16),
         start: first.start,
+        start_ms: first.start_ms,
         app_state: first.app_state.clone(),
         prompt_login: false,
         consent_asked: true,
@@ -400,6 +406,7 @@ async fn fresh_trip(app: &AppState, first: &Attempt, clear: Vec<String>) -> Resp
         verifier: rand_b64(32),
         nonce: rand_b64(16),
         start: first.start,
+        start_ms: first.start_ms,
         app_state: first.app_state.clone(),
         prompt_login: true,
         consent_asked: first.consent_asked,
@@ -593,6 +600,7 @@ fn confirm_page(app: &AppState, first: &Attempt, pending: Pending, who: Option<&
         verifier: String::new(),
         nonce: String::new(),
         start: first.start,
+        start_ms: first.start_ms,
         app_state: first.app_state.clone(),
         prompt_login: first.prompt_login,
         consent_asked: first.consent_asked,
@@ -942,6 +950,22 @@ pub async fn callback(State(app): State<AppState>, req: Request) -> Response {
     if subject.is_empty() {
         return error_back(&app, &a, "server_error", &clear);
     }
+    // Whom the directory says has left is refused before anything else is
+    // done for them, and so is a sign-in begun before they left and came back
+    // (DESIGN.md section 19). Checked again under the locks.
+    let matched = crate::directory::match_value(&app.cfg, &claims);
+    match crate::directory::refuse_left(&app.pool, &app.cfg, &subject, matched.as_deref(), a.start_ms).await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!("a sign-in was refused: the directory says this person has left, or had since it began");
+            app.wake();
+            return error_back(&app, &a, "access_denied", &clear);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the directory's record could not be read at a sign-in");
+            return error_back(&app, &a, "temporarily_unavailable", &clear);
+        }
+    }
     let issuer = app.cfg.oidc.issuer.clone();
     let found: Result<Option<(Uuid, String, Option<i64>)>, sqlx::Error> =
         sqlx::query_as("select id, status, fresh_login_after from accounts where provider_issuer = $1 and provider_subject = $2")
@@ -1005,6 +1029,7 @@ pub async fn callback(State(app): State<AppState>, req: Request) -> Response {
     }
     let result: anyhow::Result<Outcome> = async {
         let mut tx = app.pool.begin().await?;
+        crate::directory::lock_for_sign_in(&mut tx, &app.cfg, matched.as_deref()).await?;
         let now = crate::db::now(&mut *tx).await?;
         sqlx::query(
             "insert into accounts (id, provider_issuer, provider_subject, email, created_at)
@@ -1063,6 +1088,9 @@ pub async fn callback(State(app): State<AppState>, req: Request) -> Response {
             RefreshStep::SecondTrip => return Ok(Outcome::SecondTrip),
             RefreshStep::Refuse => return Ok(Outcome::WithoutRefreshToken),
         }
+        if !crate::directory::at_sign_in(&mut tx, &app.cfg, &acct, matched.as_deref(), a.start_ms).await? {
+            return Ok(Outcome::Refused("access_denied"));
+        }
         if let Some(rt) = &tokens.refresh_token {
             let sealed = app.sealer.seal(Purpose::Refresh, &["accounts", &id.to_string()], rt.as_bytes());
             sqlx::query(
@@ -1110,6 +1138,7 @@ pub async fn callback(State(app): State<AppState>, req: Request) -> Response {
         Ok(Outcome::Code(code))
     }
     .await;
+    app.wake();
     match result {
         Ok(Outcome::Code(code)) => {
             let to = back_to_app(&app, &a.return_to, a.app_state.as_deref(), &[("code", &code)]);
@@ -1200,6 +1229,7 @@ mod tests {
             verifier: String::new(),
             nonce: String::new(),
             start: 5,
+            start_ms: 5000,
             app_state: None,
             prompt_login: false,
             consent_asked: false,
@@ -1221,6 +1251,7 @@ mod tests {
                 verifier: "v".into(),
                 nonce: "n".into(),
                 start: 5,
+                start_ms: 5000,
                 app_state: None,
                 prompt_login: false,
                 consent_asked: false,

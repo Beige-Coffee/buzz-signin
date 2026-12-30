@@ -14,8 +14,9 @@ server after this one and is not covered.
 Three searches, each a FAIL when it finds anything:
 
 1. The secrets ../stack.sh made for this stack: the provider's client secret, the admin
-   client's secret, the test people's passwords, the database password and
-   each master secret, the last in hex and in base64.
+   client's secret, the test people's passwords, the database password, the
+   directory's token, the operator key and each master secret, the last in
+   hex and in base64.
 2. Every credential this script makes or sees in one more round of the
    flows, the refused ones included: the provider's code and session_state,
    the callback's query string, the login cookie, the login code, the
@@ -151,6 +152,8 @@ def fixed_values(seen):
     for pw in [*sc.SECRETS["passwords"].values(), *sc._made().values()]:
         seen.add("a test person's password", pw)
     seen.add("the database password", sc.SECRETS["signin_db_password"])
+    seen.add("the directory's token", sc.SECRETS["directory_token"])
+    seen.add("the operator key", sc.SECRETS["operator_key"])
     r = subprocess.run(["docker", "exec", SERVER, "sh", "-c", 'for f in /data/*.bin; do base64 -w0 "$f"; echo; done'],
                        capture_output=True, text=True, timeout=30)
     n = 0

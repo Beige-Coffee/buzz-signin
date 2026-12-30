@@ -1,7 +1,7 @@
 #!/bin/sh
 # Every stack check, run together on fresh data.
 #
-#   PY=/path/to/python tests/run_all.sh          # pinned main-branch relay
+#   PY=/path/to/python tests/run_all.sh          # relay release 0.5.0
 #   RELAY_IMAGE=ghcr.io/block/buzz:0.3.0 PY=... tests/run_all.sh
 #   PY=... tests/run_all.sh up signin leaks         # only the parts named
 #
@@ -34,23 +34,25 @@ part() { # name, then the command
   fi
 }
 
-echo "relay image: ${RELAY_IMAGE:-ghcr.io/block/buzz:sha-5414efb}"
+echo "relay image: ${RELAY_IMAGE:-ghcr.io/block/buzz:0.5.0}"
 part up "$STACK/stack.sh" up
 if [ "$fails" -ne 0 ]; then
   echo "the stack did not start, so nothing was checked: see $LOG/all-$RUN-up.txt"
   exit 1
 fi
 part signin "$PY" -B "$HERE/signin_checks.py"
-# Agents before removal: removal ends with `recover`, which disconnects every
-# key the restored data knows, the community admin's among them, and relay
-# 0.3.0 blocks a whole key until the block's `until` (DESIGN.md section 11);
-# the agents part needs the admin. Both reset the person they share
-# (removal_checks.fresh_start).
+# Agents and directory before removal: removal ends with `recover`, which
+# disconnects every key the restored data knows, the community admin's among
+# them, and relay 0.3.0 blocks a whole key until the block's `until`
+# (DESIGN.md section 11). There both parts need the admin. Agents and removal
+# reset the person they share (removal_checks.fresh_start).
 # A run starts with `up`, which deletes the data, so no earlier removal
-# carries over. Parts run by hand on 0.3.0 without `up`: agents fails for up
-# to an hour after a removal, the assertion lifetime (signin.toml), since the
-# server sends the blocks again to a restarted relay (src/delivery.rs).
+# carries over. Parts run by hand on 0.3.0 without `up`: agents and directory
+# fail for up to an hour after a removal, the assertion lifetime
+# (signin.toml), since the server sends the blocks again to a restarted relay
+# (src/delivery.rs).
 part agents "$PY" -B "$HERE/agent_checks.py"
+part directory "$PY" -B "$HERE/directory_relay_checks.py"
 part removal "$PY" -B "$HERE/removal_checks.py"
 part mixup "$PY" -B "$HERE/mixup.py"
 part allow-login "$PY" -B "$HERE/allow_login_checks.py"

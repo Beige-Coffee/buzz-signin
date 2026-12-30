@@ -14,11 +14,14 @@ This is an early version. It has had no independent security audit.
 | The master secret | The files `master_secret_files` names | It decrypts the signing keys and the refresh tokens |
 | Refresh tokens | The database, encrypted | They let the server ask the provider whether a person still has access |
 | Session tokens, login codes and agent grants | Hashes in the database, the tokens themselves on devices | Each is a bearer credential at this server |
+| The directory's tokens and the operators' keys | The files `token_files` and `operator_key_file` name; of a token only its hash stays in memory | A token's holder can say who has left and who is back. An operator's key can change member lists and more at the relay |
+| Who works at the company: the user name, the `externalId` and whether they are active, of everybody the directory has ever listed | The database, for good: it is what keeps out those who have left | It is a list of people, usually with their email addresses |
 | The commands that cut connections | Signed, single use, sent to each relay | A lost one leaves a removed person connected |
 
 ## Whom it trusts
 
 - **The provider,** for who a person is, and **the operator's configuration,** for who may enter. A provider that signs in the wrong person, or that lets a browser back in without a new login after an unlink, gets past the server's checks (below).
+- **The company's directory,** with directory sync, for who has joined and who has left. It can't let anybody in whom the access rules refuse, and can't undo a block.
 - **Whoever can write to the database.** They control who may enter.
 - **The relay,** to check assertions and to act on the server's commands.
 - **The person's device,** which holds their Nostr key and their session token.
@@ -36,7 +39,7 @@ This is an early version. It has had no independent security audit.
 
 ## What the tests show
 
-The automated checks run on a local stack with Keycloak and a Buzz relay (`stack/tests/run_all.sh`). These results are from the run of 2026-12-27 on a relay from Buzz's main branch. The same checks passed on relay release 0.3.0.
+The automated checks run on a local stack with Keycloak and a Buzz relay (`stack/tests/run_all.sh`). These results are from the run of 2026-12-30 on relay release 0.5.0. The same checks passed on release 0.3.0.
 
 | Threat | Test | Result |
 |---|---|---|
@@ -49,6 +52,7 @@ The automated checks run on a local stack with Keycloak and a Buzz relay (`stack
 | A restored backup | `removal_checks.py`, `db_checks.py` | Started on the restored data, the server refused to serve and left it as it was. `recover` then dropped everyone that data knew |
 | A hostile phone app's sign-in while the person is still signed in at the provider | `continue_checks.py` | The "Continue as ...?" page appeared. Its answer was refused without the cookie, with a wrong form value and from another site |
 | A provider that fails, or answers late | `session_checks.py` | Nobody was signed out by a failure, and a late refusal did not end a newer sign-in |
+| A person the directory switches off or deletes | On 2026-12-27: `directory_checks.py` with stand-in relays, `directory_relay_checks.py` with a real one, and `authentik_checks.py` with a directory that isn't ours | Sessions and agents' grants ended with the directory's answer, the key was off every list that answered within a second, and a leave during a sign-in left neither a session nor a key behind |
 | Secrets in the logs | `log_leak_checks.py` | None found: not the stack's own secrets, not one round's credentials, and nothing with a credential's shape |
 
 The by-hand tests with Entra ID, Okta and Google are in [DESIGN.md](DESIGN.md), section 9.
@@ -69,9 +73,9 @@ The by-hand tests with Entra ID, Okta and Google are in [DESIGN.md](DESIGN.md), 
    - Prefer a claimed `https` app callback to a private-use scheme. It needs no page.
 4. **An eavesdropper between the server and Postgres.** The database driver is built without TLS, so anyone on that path can read or change what crosses it. Keep Postgres on the same host or on a private network. A database that requires TLS refuses the server.
 5. **A stolen session token before its account is linked.** A session token is a bearer token. Before a key is linked, a thief with the token could link their own key, within the 15 minutes an unlinked session lives. Once a key is linked, the token yields assertions only for that key, which are useless without it. It can still revoke that person's agents. Bound sessions (DPoP) would close this and are not in this version.
-6. **A removal that the server can't see.** The server learns of a removal at the provider when the provider refuses the person's refresh token. It checks every 15 minutes for someone connected and every hour for someone signed in but not connected. If the person has no live session or agent and `watch_signed_out` is off, the server learns nothing until they sign in again. Their key stays on the relay's member list until someone removes it there.
+6. **A removal that the server can't see.** The server learns of a removal at the provider when the provider refuses the person's refresh token. It checks every 15 minutes for someone connected and every hour for someone signed in but not connected. If the person has no live session or agent and `watch_signed_out` is off, the server learns nothing until they sign in again. Their key stays on the relay's member list until someone removes it there. With directory sync the directory says so itself, and none of this holds for the people it lists (DESIGN.md, section 19). It depends on the directory telling this server: one that is set up wrong, so that `externalId` doesn't equal `match_claim`, matches nobody and cuts nobody off.
 7. **A revocation the relay never receives.** A live connection then lasts until its assertion runs out, one hour by default. The relay refuses every command while its clock and the server's are more than 60 seconds apart. `status` shows both.
-8. **Relay release 0.3.0's coarse revocation.** It blocks a revoked key outright for up to one assertion lifetime, even when the person is allowed straight back.
+8. **Relay release 0.3.0's coarse revocation.** It blocks a revoked key outright for up to one assertion lifetime, even when the person is allowed straight back. Release 0.4.0 and later don't.
 9. **Whoever holds both the database and the master secret.** They control access, and a stolen signing key lets its holder make an agent assertion naming any member as owner. `keys reset` replaces every key and ends every session.
 10. **A compromised device.** Keys stay on devices, so a key is only as safe as its device. `users unlink` is the response to a lost one.
 11. **A secret the log check does not know.** The check searches the server's whole log for the run's own secrets and for the shapes of all credentials. A secret that is neither would be missed.
